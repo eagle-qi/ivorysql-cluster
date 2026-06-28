@@ -1,0 +1,46 @@
+# ============================================================
+# Prometheus 配置 - IvorySQL 集群监控
+# ============================================================
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: 'ivorysql-cluster'
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 'alertmanager:9093'
+
+rule_files:
+  - '/etc/prometheus/alert-rules.yml'
+
+scrape_configs:
+  # Prometheus 自身
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # 监控主机 Node Exporter
+  - job_name: 'node_exporter_monitor'
+    static_configs:
+      - targets: ['{{ monitor_ip }}:{{ node_exporter_port }}']
+        labels:
+          instance: 'monitor'
+
+  # Postgres Exporter - 监控 IvorySQL 主节点
+  - job_name: 'postgres_exporter_primary'
+    static_configs:
+      - targets: ['{{ monitor_ip }}:{{ postgres_exporter_port }}']
+        labels:
+          instance: 'ivorysql-primary'
+          cluster: 'ivorysql-cluster'
+
+  # Postgres Exporter - 监控 IvorySQL 备节点
+  - job_name: 'postgres_exporter_standby'
+    static_configs:
+      - targets: ['{{ monitor_ip }}:{{ postgres_exporter_port | int + 1 }}']
+        labels:
+          instance: 'ivorysql-standby'
+          cluster: 'ivorysql-cluster'

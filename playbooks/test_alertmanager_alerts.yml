@@ -1,0 +1,801 @@
+---
+# ============================================================
+# Alertmanager 告警测试 Playbook
+# 测试三个告警:
+#   1. IvorySQLStandbyNotRecovering
+#   2. IvorySQLReplicationLag
+#   3. IvorySQLReplicationDown
+#
+# 用法:
+#   ansible-playbook playbooks/test_alertmanager_alerts.yml --tags diagnose
+#   ansible-playbook playbooks/test_alertmanager_alerts.yml --tags test_replication_down
+#   ansible-playbook playbooks/test_alertmanager_alerts.yml --tags test_replication_lag
+#   ansible-playbook playbooks/test_alertmanager_alerts.yml --tags test_standby_not_recovering
+#   ansible-playbook playbooks/test_alertmanager_alerts.yml --tags cleanup
+# ============================================================
+
+# ==================== 第 0 步: 诊断 - 检查 Prometheus 指标 ====================
+- name: "[诊断] 检查 Prometheus 指标和当前告警状态"
+  hosts: monitor
+  gather_facts: false
+  tags: [diagnose]
+  tasks:
+    # --- 0a. 检查 pg_stat_replication 系列指标是否存在 ---
+    - name: "[诊断] 查询 pg_stat_replication 系列指标"
+      uri:
+        url: "http://localhost:9090/api/v1/label/__name__/values"
+        method: GET
+        return_content: true
+      register: all_metrics
+
+    - name: "[诊断] 部署指标分析脚本"
+      copy:
+        content: |
+          import json, sys
+          metrics = json.load(sys.stdin)
+          pg_repl = [m for m in metrics['data'] if 'pg_stat_replication' in m.lower()]
+          pg_up = [m for m in metrics['data'] if 'pg_up' in m.lower()]
+          pg_rec = [m for m in metrics['data'] if 'recovery' in m.lower()]
+          print("=== pg_stat_replication 相关指标 ===")
+          for m in sorted(pg_repl):
+              print("  " + m)
+          print("=== pg_up 相关指标 ===")
+          for m in sorted(pg_up):
+              print("  " + m)
+          print("=== recovery 相关指标 ===")
+          for m in sorted(pg_rec):
+              print("  " + m)
+          # 检查关键指标是否存在
+          all_names = [m.lower() for m in metrics['data']]
+          checks = {
+              'pg_up': 'pg_up',
+              'pg_replication_is_replica': 'pg_replication_is_replica',
+              'pg_replication_lag_seconds': 'pg_replication_lag_seconds',
+              'pg_stat_replication_pg_current_wal_lsn_bytes': 'pg_stat_replication_pg_current_wal_lsn_bytes',
+              'pg_stat_replication_pg_wal_lsn_diff': 'pg_stat_replication_pg_wal_lsn_diff',
+          }
+          print("=== 告警规则指标存在性检查 ===")
+          for desc, name in checks.items():
+              print("  {}: {}".format(name, "EXISTS" if name in all_names else "MISSING"))
+        dest: /tmp/diag_metrics.py
+
+    - name: "[诊断] 分析指标"
+      shell: "echo '{{ all_metrics.json | to_json }}' | python3 /tmp/diag_metrics.py"
+      register: metrics_analysis
+      changed_when: false
+
+    - name: "[诊断] 显示指标分析结果"
+      debug:
+        msg: "{{ metrics_analysis.stdout_lines }}"
+
+    # --- 0b. 查询当前各指标瞬时值 ---
+    - name: "[诊断] 查询 pg_replication_is_replica 当前值"
+      uri:
+        url: "http://localhost:9090/api/v1/query?query=pg_replication_is_replica"
+        return_content: true
+      register: query_recovery_status
+
+    - name: "[诊断] 查询 pg_replication_lag_seconds 当前值"
+      uri:
+        url: "http://localhost:9090/api/v1/query?query=pg_replication_lag_seconds"
+        return_content: true
+      register: query_repl_lag
+
+    - name: "[诊断] 查询 pg_up 当前值"
+      uri:
+        url: "http://localhost:9090/api/v1/query?query=pg_up"
+        return_content: true
+      register: query_pg_up
+
+    - name: "[诊断] 部署瞬时值分析脚本"
+      copy:
+        content: |
+          import json, sys
+
+          def show_query(name, result_json):
+              data = json.loads(result_json)
+              results = data.get('data', {}).get('result', [])
+              print("=== {} ===".format(name))
+              if not results:
+                  print("  (无数据)")
+                  return
+              for r in results:
+                  labels = r.get('metric', {})
+                  value = r.get('value', [None, None])
+                  inst = labels.get('instance', '?')
+                  print("  instance={} value={}".format(inst, value[1]))
+
+          show_query("pg_replication_is_replica", sys.argv[1])
+          show_query("pg_replication_lag_seconds", sys.argv[2])
+          show_query("pg_up", sys.argv[3])
+        dest: /tmp/diag_values.py
+
+    - name: "[诊断] 分析瞬时值"
+      shell: |
+        python3 /tmp/diag_values.py \
+          '{{ query_recovery_status.json | to_json }}' \
+          '{{ query_repl_lag.json | to_json }}' \
+          '{{ query_pg_up.json | to_json }}'
+      register: values_analysis
+      changed_when: false
+
+    - name: "[诊断] 显示瞬时值分析"
+      debug:
+        msg: "{{ values_analysis.stdout_lines }}"
+
+    # --- 0c. 当前 Prometheus Alert 状态 ---
+    - name: "[诊断] 查询当前 Prometheus Firing 告警"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts
+
+    - name: "[诊断] 部署告警分析脚本"
+      copy:
+        content: |
+          import json, sys
+          data = json.load(sys.stdin)
+          alerts = data['data']['alerts']
+          firing = [a for a in alerts if a.get('state') == 'firing']
+          pending = [a for a in alerts if a.get('state') == 'pending']
+          print("=== Prometheus 告警状态 ===")
+          print("Firing: {}   Pending: {}".format(len(firing), len(pending)))
+          target = ['IvorySQLStandbyNotRecovering', 'IvorySQLReplicationLag', 'IvorySQLReplicationDown']
+          for a in firing:
+              n = a['labels'].get('alertname','?')
+              s = a['labels'].get('severity','?')
+              i = a['labels'].get('instance','?')
+              marker = ' <-- TARGET' if n in target else ''
+              print("  [FIRING] {} | sev={} | instance={}{}".format(n, s, i, marker))
+          if pending:
+              for a in pending:
+                  n = a['labels'].get('alertname','?')
+                  s = a['labels'].get('severity','?')
+                  i = a['labels'].get('instance','?')
+                  marker = ' <-- TARGET' if n in target else ''
+                  print("  [PENDING] {} | sev={} | instance={}{}".format(n, s, i, marker))
+          print("")
+          for t in target:
+              f = any(t in str(a.get('labels',{}).get('alertname','')) for a in firing)
+              p = any(t in str(a.get('labels',{}).get('alertname','')) for a in pending)
+              if f:  print("{}: FIRING".format(t))
+              elif p: print("{}: PENDING".format(t))
+              else:   print("{}: INACTIVE".format(t))
+        dest: /tmp/diag_alerts.py
+
+    - name: "[诊断] 分析告警状态"
+      shell: "echo '{{ prom_alerts.json | to_json }}' | python3 /tmp/diag_alerts.py"
+      register: alerts_analysis
+      changed_when: false
+
+    - name: "[诊断] 显示告警分析"
+      debug:
+        msg: "{{ alerts_analysis.stdout_lines }}"
+
+    # --- 0d. Alertmanager 告警 ---
+    - name: "[诊断] 查询 Alertmanager 告警"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: am_alerts
+
+    - name: "[诊断] 部署 Alertmanager 分析脚本"
+      copy:
+        content: |
+          import json, sys
+          data = json.load(sys.stdin)
+          target = ['IvorySQLStandbyNotRecovering', 'IvorySQLReplicationLag', 'IvorySQLReplicationDown']
+          print("=== Alertmanager 告警状态 ===")
+          print("告警总数: {}".format(len(data)))
+          for a in data:
+              labels = a.get('labels',{})
+              status = a.get('status',{}).get('state','?')
+              inhibited = a.get('status',{}).get('inhibitedBy')
+              inh = ""
+              if inhibited:
+                  inh = " [Inhibited by: {}]".format(','.join(inhibited))
+              n = labels.get('alertname','?')
+              marker = ' <-- TARGET' if n in target else ''
+              print("  [{}] {} | sev={} | inst={}{}{}".format(
+                  status.upper(), n,
+                  labels.get('severity','?'),
+                  labels.get('instance','?'),
+                  inh, marker))
+          print("")
+          for t in target:
+              found = [a for a in data if a.get('labels',{}).get('alertname') == t]
+              if found:
+                  st = found[0].get('status',{}).get('state','?')
+                  print("{}: {} in Alertmanager".format(t, st.upper()))
+              else:
+                  print("{}: NOT IN ALERTMANAGER".format(t))
+        dest: /tmp/diag_am_alerts.py
+
+    - name: "[诊断] 分析 Alertmanager 告警"
+      shell: "echo '{{ am_alerts.json | to_json }}' | python3 /tmp/diag_am_alerts.py"
+      register: am_alerts_analysis
+      changed_when: false
+
+    - name: "[诊断] 显示 Alertmanager 分析"
+      debug:
+        msg: "{{ am_alerts_analysis.stdout_lines }}"
+
+
+# ==================== 测试 1: IvorySQLReplicationDown ====================
+# 触发器: absent(pg_stat_replication_pg_current_wal_lsn_bytes{state="streaming"}) (for 2m)
+# 方法: 停止备节点 → 主节点上的 streaming 流复制消失 → absent() 返回 1
+- name: "[测试1a] IvorySQLReplicationDown - 停止备节点"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_replication_down]
+  tasks:
+    - name: "  [1.1] 记录备节点当前状态"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "NOT_RUNNING"
+      register: standby_status_before
+      changed_when: false
+
+    - name: "  [1.2] 显示当前状态"
+      debug:
+        msg: "备节点状态: {{ standby_status_before.stdout }}"
+
+    - name: "  [1.3] 在主节点写入标记"
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} <<'EOSQL'
+        {{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} <<EOF
+        CREATE TABLE IF NOT EXISTS alert_test_log (id SERIAL PRIMARY KEY, test_name TEXT, ts TIMESTAMPTZ DEFAULT now());
+        INSERT INTO alert_test_log (test_name) VALUES ('ReplicationDown-Test-Before');
+        EOF
+        EOSQL
+
+    - name: "  [1.4] 停止备节点 (fast mode)"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      register: stop_standby
+      ignore_errors: true
+
+    - name: "  [1.5] 确认备节点端口已关闭"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' || break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_OPEN" || echo "PORT_CLOSED"
+      register: port_close_check
+      changed_when: false
+      failed_when: false
+
+    - name: "  [1.6] 断言备节点已停止"
+      assert:
+        that:
+          - stop_standby.rc == 0 or stop_standby is not failed
+        fail_msg: "备节点停止失败"
+        success_msg: "✅ 备节点已停止"
+
+    - name: "  [1.7] 在主节点确认流复制已中断"
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT application_name, state FROM pg_stat_replication"'
+      register: replication_state_after
+      changed_when: false
+
+    - name: "  [1.8] 显示流复制状态"
+      debug:
+        msg: "主节点流复制状态:\n{{ replication_state_after.stdout }}"
+
+- name: "[测试1b] IvorySQLReplicationDown - 等待并验证告警"
+  hosts: monitor
+  gather_facts: false
+  tags: [test_replication_down]
+  tasks:
+    - name: "  [1.9] 等待 150s (Prometheus 采集 + for:2m)"
+      pause:
+        seconds: 150
+
+    - name: "  [1.10] 查询 Prometheus 告警"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: test1_prom_alerts
+
+    - name: "  [1.11] 查询 Alertmanager 告警"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: test1_am_alerts
+
+    - name: "  [1.12] 部署验证脚本"
+      copy:
+        content: |
+          import json, sys
+
+          prom_data = json.loads(sys.argv[1])
+          am_data   = json.loads(sys.argv[2])
+
+          print("=" * 55)
+          print("测试结果: IvorySQLReplicationDown")
+          print("=" * 55)
+
+          # Prometheus 分析
+          alerts = prom_data['data']['alerts']
+          firing = [a for a in alerts if a.get('state') == 'firing']
+          pending = [a for a in alerts if a.get('state') == 'pending']
+          target_name = 'IvorySQLReplicationDown'
+
+          found_f = [a for a in firing if a['labels'].get('alertname') == target_name]
+          found_p = [a for a in pending if a['labels'].get('alertname') == target_name]
+
+          print("\n--- Prometheus 状态 ---")
+          if found_f:
+              print("PASS: {} 已触发 FIRING".format(target_name))
+              for a in found_f:
+                  print("  instance={} severity={}".format(
+                      a['labels'].get('instance','?'),
+                      a['labels'].get('severity','?')))
+          elif found_p:
+              print("PENDING: {} 处于 pending (等待 for:2m)".format(target_name))
+          else:
+              print("FAIL: {} 未触发 - 可能 pg_stat_replication_pg_current_wal_lsn_bytes 指标不存在, 备节点未停止或主节点的 pg_stat_replication 视图为空".format(target_name))
+
+          # Alertmanager 分析
+          print("\n--- Alertmanager 状态 ---")
+          am_target = [a for a in am_data if a.get('labels',{}).get('alertname') == target_name]
+          if am_target:
+              st = am_target[0].get('status',{}).get('state','?')
+              print("{} 在 Alertmanager 中状态: {}".format(target_name, st.upper()))
+              inh = am_target[0].get('status',{}).get('inhibitedBy')
+              if inh:
+                  print("  注意: 被抑制规则抑制: {}".format(inh))
+          else:
+              print("{} 未出现在 Alertmanager 中".format(target_name))
+
+          # 检查 pg_stat_replication_pg_current_wal_lsn_bytes 指标
+          print("\n--- 指标检查 ---")
+          # 同时检查是否有其他方式确认复制中断
+          all_firing_names = [a['labels'].get('alertname','') for a in firing]
+          ivory_down = 'IvorySQLDown' in all_firing_names
+          print("IvorySQLDown (standby): {}".format("FIRING" if ivory_down else "NOT FIRING"))
+        dest: /tmp/test1_verify.py
+
+    - name: "  [1.13] 验证结果"
+      shell: |
+        python3 /tmp/test1_verify.py \
+          '{{ test1_prom_alerts.json | to_json }}' \
+          '{{ test1_am_alerts.json | to_json }}'
+      register: test1_result
+      changed_when: false
+
+    - name: "  [1.14] 显示测试结果"
+      debug:
+        msg: "{{ test1_result.stdout_lines }}"
+
+
+# ==================== 测试 2: IvorySQLStandbyNotRecovering ====================
+# 触发器: pg_replication_is_replica{instance="ivorysql-standby"} == 0 (for 2m)
+# 方法: 启动并提升备节点 → pg_replication_is_replica 从 1 → 0
+# 注意: 使用 instance 过滤确保仅在备节点上检测，不会在主节点上误报
+- name: "[测试2a] IvorySQLStandbyNotRecovering - 启动并提升备节点"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_standby_not_recovering]
+  tasks:
+    - name: "  [2.1] 确认备节点当前状态"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "NOT_RUNNING"
+      register: standby_status
+      changed_when: false
+
+    - name: "  [2.2] 如果未运行则启动 (恢复 standby 模式)"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+      register: start_standby
+      when: "'NOT_RUNNING' in standby_status.stdout"
+
+    - name: "  [2.3] 等待启动完成"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' && break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "STARTED" || echo "NOT_STARTED"
+      register: port_wait
+      changed_when: false
+      when: "'NOT_RUNNING' in standby_status.stdout"
+
+    - name: "  [2.4] 提升前确认 standby 处于 recovery 模式"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: before_promote
+      changed_when: false
+
+    - name: "  [2.5] 显示提升前的角色"
+      debug:
+        msg: "提升前 pg_is_in_recovery() = {{ before_promote.stdout | trim }} (t=Standby, f=Primary)"
+
+    - name: "  [2.6] 执行 pg_ctl promote"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} promote'
+      register: promote_result
+
+    - name: "  [2.7] 等待 promote 完成后验证角色"
+      shell: |
+        sleep 3
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: after_promote
+      changed_when: false
+
+    - name: "  [2.8] 显示提升后的角色"
+      debug:
+        msg: "提升后 pg_is_in_recovery() = {{ after_promote.stdout | trim }} (f=已提升为Primary)"
+
+    - name: "  [2.9] 断言提升成功"
+      assert:
+        that:
+          - "'f' in after_promote.stdout"
+        fail_msg: "备节点提升失败"
+        success_msg: "✅ 备节点已提升为主节点 (recovery_status: 1 → 0)"
+
+    - name: "  [2.10] 新主节点写入测试"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "
+        INSERT INTO alert_test_log (test_name) VALUES (\$SQL\$StandbyPromoted-Test\$SQL\$);
+        "'
+      register: promoted_write
+
+- name: "[测试2b] IvorySQLStandbyNotRecovering - 等待并验证告警"
+  hosts: monitor
+  gather_facts: false
+  tags: [test_standby_not_recovering]
+  tasks:
+    - name: "  [2.11] 等待 150s (Prometheus 采集 + for:2m)"
+      pause:
+        seconds: 150
+
+    - name: "  [2.12] 查询 pg_replication_is_replica 指标 (验证已变为 0)"
+      uri:
+        url: "http://localhost:9090/api/v1/query?query=pg_replication_is_replica"
+        return_content: true
+      register: recovery_metric
+
+    - name: "  [2.13] 查询 Prometheus 告警"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: test2_prom_alerts
+
+    - name: "  [2.14] 查询 Alertmanager 告警"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: test2_am_alerts
+
+    - name: "  [2.15] 部署验证脚本"
+      copy:
+        content: |
+          import json, sys
+
+          recovery_data = json.loads(sys.argv[1])
+          prom_data     = json.loads(sys.argv[2])
+          am_data       = json.loads(sys.argv[3])
+
+          print("=" * 55)
+          print("测试结果: IvorySQLStandbyNotRecovering")
+          print("=" * 55)
+
+          # 显示 pg_replication_is_replica 当前值
+          print("\n--- pg_replication_is_replica 当前值 ---")
+          for r in recovery_data.get('data',{}).get('result',[]):
+              inst  = r['metric'].get('instance','?')
+              value = r['value'][1]
+              print("  instance={} value={} ({}recovery mode)".format(
+                  inst, value, "NOT in " if value == "0" else "in "))
+
+          # Prometheus 告警
+          alerts = prom_data['data']['alerts']
+          firing  = [a for a in alerts if a.get('state') == 'firing']
+          pending = [a for a in alerts if a.get('state') == 'pending']
+          target  = 'IvorySQLStandbyNotRecovering'
+
+          print("\n--- Prometheus 告警 ---")
+          found_f = [a for a in firing  if a['labels'].get('alertname') == target]
+          found_p = [a for a in pending if a['labels'].get('alertname') == target]
+
+          if found_f:
+              print("PASS: {} 已触发 FIRING".format(target))
+              for a in found_f:
+                  print("  instance={} severity={}".format(
+                      a['labels'].get('instance','?'),
+                      a['labels'].get('severity','?')))
+              # 检查是否在 standby 实例上触发
+              standby_f = [a for a in found_f if 'standby' in a['labels'].get('instance','')]
+              primary_f = [a for a in found_f if 'primary' in a['labels'].get('instance','')]
+              if primary_f:
+                  print("  ⚠ 注意: 该告警也在 primary 实例上触发!")
+                  print("  这可能表示告警规则需要添加 instance 过滤条件")
+          elif found_p:
+              print("PENDING: {} 处于 pending (等待 for:2m)".format(target))
+          else:
+              print("FAIL: {} 未触发".format(target))
+              # 原因分析
+              all_instances_firing = [(a['labels'].get('instance','?'), a['labels'].get('alertname','?')) for a in firing]
+              print("  当前所有 firing 告警: {}".format(all_instances_firing))
+
+          # Alertmanager
+          print("\n--- Alertmanager 告警 ---")
+          am_target = [a for a in am_data if a.get('labels',{}).get('alertname') == target]
+          if am_target:
+              st = am_target[0].get('status',{}).get('state','?')
+              print("{} 在 Alertmanager 中状态: {}".format(target, st.upper()))
+          else:
+              print("{} 未出现在 Alertmanager 中".format(target))
+        dest: /tmp/test2_verify.py
+
+    - name: "  [2.16] 验证结果"
+      shell: |
+        python3 /tmp/test2_verify.py \
+          '{{ recovery_metric.json | to_json }}' \
+          '{{ test2_prom_alerts.json | to_json }}' \
+          '{{ test2_am_alerts.json | to_json }}'
+      register: test2_result
+      changed_when: false
+
+    - name: "  [2.17] 显示测试结果"
+      debug:
+        msg: "{{ test2_result.stdout_lines }}"
+
+
+# ==================== 测试 3: IvorySQLReplicationLag ====================
+# 触发器: pg_stat_replication_pg_wal_lsn_diff{state="streaming"} > 100MB (for 5m)
+# 方法: 
+#   方案A - 暂停备节点 WAL 回放 + 主节点大量写入 → 制造 LSN 延迟
+#   方案B - 直接通过 Prometheus API 评估表达式（更快）
+#
+# 为减少等待时间，采用方案B为主 + 方案A辅助的方式
+- name: "[测试3a] IvorySQLReplicationLag - 检查当前 lag 并尝试制造延迟"
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_replication_lag]
+  tasks:
+    - name: "  [3.1] 确认备节点状态 (备节点是否在运行)"
+      delegate_to: "{{ groups['ivorysql_standby'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "NOT_RUNNING"
+      register: standby_running_status
+      changed_when: false
+
+    - name: "  [3.2] 显示备节点运行状态"
+      debug:
+        msg: "备节点状态: {{ standby_running_status.stdout }}"
+
+    - name: "  [3.3] 如果备节点未运行则启动它"
+      delegate_to: "{{ groups['ivorysql_standby'][0] }}"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+      when: "'NOT_RUNNING' in standby_running_status.stdout"
+      ignore_errors: true
+
+    - name: "  [3.4] 查询当前流复制延迟 (主节点视角)"
+      shell: |
+        su - {{ ivorysql_user }} <<'EOSQL'
+        {{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} <<EOF
+        SELECT application_name, state, sync_state,
+               replay_lag, write_lag, flush_lag
+        FROM pg_stat_replication
+        EOF
+        EOSQL
+      register: current_repl_info
+      changed_when: false
+
+    - name: "  [3.5] 显示当前流复制延迟"
+      debug:
+        msg: "当前流复制延迟:\n{{ current_repl_info.stdout }}"
+
+    - name: "  [3.6] 在备节点暂停 WAL 回放"
+      delegate_to: "{{ groups['ivorysql_standby'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT pg_wal_replay_pause()"'
+      register: pause_result
+      when: "'NOT_RUNNING' not in standby_running_status.stdout"
+
+    - name: "  [3.7] 显示暂停结果"
+      debug:
+        msg: "WAL 回放暂停: {{ pause_result.stdout | default('备节点未运行，跳过') }}"
+      when: pause_result is defined
+
+    - name: "  [3.8] 在主节点大量写入数据制造延迟"
+      shell: |
+        su - {{ ivorysql_user }} -c "{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c 'CREATE TABLE IF NOT EXISTS replag_test_data (id SERIAL PRIMARY KEY, data TEXT, ts TIMESTAMPTZ DEFAULT now())'"
+        su - {{ ivorysql_user }} -c '
+        for i in $(seq 1 100); do
+          {{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO replag_test_data (data) SELECT md5(random()::text) FROM generate_series(1,1000)" >/dev/null 2>&1
+        done
+        echo "INSERT_DONE"
+        '
+      register: bulk_insert
+      changed_when: false
+
+    - name: "  [3.9] 写入完成后查询延迟"
+      shell: |
+        su - {{ ivorysql_user }} <<'EOSQL'
+        {{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} <<EOF
+        SELECT application_name, state,
+               round(EXTRACT(EPOCH FROM replay_lag))::bigint AS replay_lag_sec,
+               round(EXTRACT(EPOCH FROM write_lag))::bigint AS write_lag_sec,
+               round(EXTRACT(EPOCH FROM flush_lag))::bigint AS flush_lag_sec
+        FROM pg_stat_replication
+        EOF
+        EOSQL
+      register: repl_lag_after
+      changed_when: false
+
+    - name: "  [3.10] 显示写入后的延迟"
+      debug:
+        msg: "写入后流复制延迟:\n{{ repl_lag_after.stdout }}"
+
+- name: "[测试3b] IvorySQLReplicationLag - 通过 Prometheus API 综合验证"
+  hosts: monitor
+  gather_facts: false
+  tags: [test_replication_lag]
+  tasks:
+    - name: "  [3.11] 查询 pg_replication_lag_seconds 指标"
+      uri:
+        url: "http://localhost:9090/api/v1/query?query=pg_replication_lag_seconds{instance=\"ivorysql-standby\"}"
+        return_content: true
+      register: replag_metric
+
+    - name: "  [3.12] 查询 Prometheus 告警状态"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: test3_prom_alerts
+
+    - name: "  [3.13] 查询 Alertmanager 告警状态"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: test3_am_alerts
+
+    - name: "  [3.14] 部署验证脚本"
+      copy:
+        content: |
+          import json, sys
+
+          replag_data = json.loads(sys.argv[1])
+          prom_data   = json.loads(sys.argv[2])
+          am_data     = json.loads(sys.argv[3])
+
+          print("=" * 55)
+          print("测试结果: IvorySQLReplicationLag")
+          print("=" * 55)
+
+          # 显示 pg_stat_replication_pg_wal_lsn_diff 当前值
+          print("\n--- pg_stat_replication_pg_wal_lsn_diff 当前值 ---")
+          results = replag_data.get('data',{}).get('result',[])
+          if not results:
+              print("  ⚠ 指标无数据! 可能原因:")
+              print("    1. 备节点未在运行(无 streaming 状态)")
+              print("    2. 流复制未建立")
+              print("    3. 指标名不正确")
+          for r in results:
+              inst  = r['metric'].get('instance','?')
+              value = r['value'][1]
+              val_f = float(value)
+              threshold = 104857600.0  # 100MB
+              print("  instance={} value={} bytes ({:.1f}MB) ({} > 100MB)".format(
+                  inst, value, val_f/1048576.0, "TRIGGER" if val_f > threshold else "NO TRIGGER"))
+
+          # Prometheus 告警检查
+          print("\n--- Prometheus 告警检查 ---")
+          alerts = prom_data['data']['alerts']
+          firing  = [a for a in alerts if a.get('state') == 'firing']
+          pending = [a for a in alerts if a.get('state') == 'pending']
+          target  = 'IvorySQLReplicationLag'
+
+          found_f = [a for a in firing  if a['labels'].get('alertname') == target]
+          found_p = [a for a in pending if a['labels'].get('alertname') == target]
+
+          # 只有当指标值 > 300 时才期望触发
+          should_fire = False
+          for r in results:
+              if float(r['value'][1]) > 300:
+                  should_fire = True
+                  break
+
+          if found_f:
+              print("PASS: {} 已触发 FIRING".format(target))
+          elif found_p:
+              print("PENDING: {} 处于 pending (等待 for:5m)".format(target))
+          elif should_fire:
+              print("IN PROGRESS: 指标已超过阈值但还在等待 for:5m")
+              print("  可以用以下命令直接测试告警规则表达式:")
+              print("  curl 'http://localhost:9090/api/v1/query?query=pg_stat_replication_pg_wal_lsn_diff{state=\"streaming\"}>104857600'")
+          else:
+              print("NOT FIRING: 延迟尚未超过 300s 阈值")
+              if results:
+                  max_lag = max(float(r['value'][1]) for r in results)
+                  print("  当前最大延迟: {:.1f}s, 还需 {}s".format(max_lag, max(0, 300 - max_lag)))
+
+          # Alertmanager
+          print("\n--- Alertmanager 告警检查 ---")
+          am_target = [a for a in am_data if a.get('labels',{}).get('alertname') == target]
+          if am_target:
+              st = am_target[0].get('status',{}).get('state','?')
+              print("{} 在 Alertmanager 中状态: {}".format(target, st.upper()))
+          else:
+              print("{} 未出现在 Alertmanager 中 (可能未触发或阈值条件不满足)".format(target))
+        dest: /tmp/test3_verify.py
+
+    - name: "  [3.15] 验证结果"
+      shell: |
+        python3 /tmp/test3_verify.py \
+          '{{ replag_metric.json | to_json }}' \
+          '{{ test3_prom_alerts.json | to_json }}' \
+          '{{ test3_am_alerts.json | to_json }}'
+      register: test3_result
+      changed_when: false
+
+    - name: "  [3.16] 显示测试结果"
+      debug:
+        msg: "{{ test3_result.stdout_lines }}"
+
+
+# ==================== 清理: 恢复备节点 ====================
+- name: "[清理] 恢复集群初始状态"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [cleanup]
+  tasks:
+    - name: "  [C.1] 如果备节点已提升为主，停止它"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"' || echo "CANNOT_QUERY"
+      register: current_role
+      changed_when: false
+
+    - name: "  [C.2] 显示当前角色"
+      debug:
+        msg: "原备节点 pg_is_in_recovery() = {{ current_role.stdout | trim }}"
+
+    - name: "  [C.3] 停止提升后的节点"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      when: "'f' in current_role.stdout or 'CANNOT_QUERY' in current_role.stdout"
+      ignore_errors: true
+
+    - name: "  [C.4] 清理测试表"
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c "{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c 'DROP TABLE IF EXISTS replag_test_data'"
+        su - {{ ivorysql_user }} -c "{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c 'DROP TABLE IF EXISTS alert_test_log'"
+        su - {{ ivorysql_user }} -c "{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c 'DROP TABLE IF EXISTS ha_monitor_test'"
+      ignore_errors: true
+
+    - name: "  [C.5] 恢复说明"
+      debug:
+        msg:
+          - "==========================================="
+          - "⚠ 集群拓扑已变更："
+          - "  原备节点 ({{ standby_ip }}) 已被提升"
+          - "  原主节点 ({{ primary_ip }}) 可能已停止"
+          - "  请使用应急脚本恢复集群:"
+          - "  bash scripts/emergency.sh rebuild_standby"
+          - "==========================================="
+
+- name: "[清理] 等待 Alertmanager 告警恢复"
+  hosts: monitor
+  gather_facts: false
+  tags: [cleanup]
+  tasks:
+    - name: "  [C.6] 等待告警恢复 (resolve_timeout=5m)"
+      pause:
+        seconds: 90
+
+    - name: "  [C.7] 最终告警状态"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: final_alerts
+
+    - name: "  [C.8] 显示剩余告警"
+      debug:
+        msg: |
+          剩余 Firing 告警: {{ (final_alerts.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length) }}
+          {% for a in final_alerts.json.data.alerts %}
+          {% if a.state == 'firing' %}
+            [{{ a.state.upper() }}] {{ a.labels.alertname }} | instance={{ a.labels.instance }}
+          {% endif %}
+          {% endfor %}

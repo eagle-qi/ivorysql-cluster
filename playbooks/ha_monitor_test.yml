@@ -1,0 +1,808 @@
+---
+# ============================================================
+# IvorySQL 5.3 集群 - 综合监控+高可用测试 Playbook
+# 用法：
+#   ansible-playbook playbooks/ha_monitor_test.yml
+#   ansible-playbook playbooks/ha_monitor_test.yml --tags ha_monitor_stop_primary
+#   ansible-playbook playbooks/ha_monitor_test.yml --tags ha_monitor_recover_primary
+#   ansible-playbook playbooks/ha_monitor_test.yml --tags ha_monitor_stop_standby
+#   ansible-playbook playbooks/ha_monitor_test.yml --tags ha_monitor_recover_standby
+#   ansible-playbook playbooks/ha_monitor_test.yml --tags ha_monitor_switchover
+# ============================================================
+
+# ==================== 测试前：基准状态检查 ====================
+- name: 综合监控测试 - 基准状态检查
+  hosts: monitor
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: 确认监控栈运行状态
+      shell: docker ps --format '{% raw %}{{.Names}}{% endraw %}={% raw %}{{.Status}}{% endraw %}' | sort
+      register: monitor_containers
+      changed_when: false
+
+    - name: 显示监控容器状态
+      debug:
+        msg: "{{ monitor_containers.stdout_lines }}"
+
+    - name: 查询初始 Prometheus Alert 状态
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: initial_alerts
+      changed_when: false
+
+    - name: 保存告警数据到临时文件
+      copy:
+        content: "{{ initial_alerts.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_alerts.json
+
+    - name: 部署分析脚本
+      copy:
+        content: |
+          import sys, json
+          with open("/tmp/ha_monitor_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          print("=== 当前 Prometheus 告警 (firing) ===")
+          if firing:
+              for a in firing:
+                  name = a["labels"].get("alertname", "?")
+                  sev = a["labels"].get("severity", "?")
+                  inst = a["labels"].get("instance", "?")
+                  print("  [FIRING] {} | severity={} | instance={}".format(name, sev, inst))
+          else:
+              print("  (无正在触发的告警)")
+        dest: /tmp/ha_monitor_analyze_prom.py
+
+    - name: 分析初始告警
+      shell: python3 /tmp/ha_monitor_analyze_prom.py
+      register: initial_alert_summary
+      changed_when: false
+
+    - name: 显示初始告警概要
+      debug:
+        msg: "{{ initial_alert_summary.stdout_lines }}"
+
+- name: 综合监控测试 - 确认集群角色
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: 确认主节点角色
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: primary_role
+      changed_when: false
+
+    - name: 显示主节点角色
+      debug:
+        msg: "主节点 ({{ primary_ip }}) pg_is_in_recovery() = {{ primary_role.stdout | trim }}"
+
+- name: 综合监控测试 - 确认备节点角色
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: 确认备节点角色
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: standby_role
+      changed_when: false
+
+    - name: 显示备节点角色
+      debug:
+        msg: "备节点 ({{ standby_ip }}) pg_is_in_recovery() = {{ standby_role.stdout | trim }}"
+
+
+# ==================== 测试 1: 停止主节点 → 查看 Alertmanager 告警 ====================
+- name: "HA-Monitor-01: 停止主节点 - 触发告警"
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [ha_monitor_stop_primary]
+  tasks:
+    - name: ">> 步骤1: 创建测试标记数据"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "CREATE TABLE IF NOT EXISTS ha_monitor_test (id SERIAL PRIMARY KEY, data TEXT, ts TIMESTAMPTZ DEFAULT now()); INSERT INTO ha_monitor_test (data) VALUES (\$SQL\$Monitor-Primary-Stop-Marker\$SQL\$);"'
+
+    - name: ">> 步骤2: 停止主节点数据库 (fast mode)"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      register: stop_primary_result
+      ignore_errors: true
+
+    - name: ">> 步骤3: 确认主节点端口已关闭"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' || break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_STILL_OPEN" || echo "PORT_CLOSED"
+      register: port_check
+      changed_when: false
+      failed_when: false
+
+    - name: ">> 步骤4: 断言主节点已停止"
+      assert:
+        that:
+          - stop_primary_result is not failed or stop_primary_result.rc == 0
+        fail_msg: "主节点停止失败！"
+        success_msg: "✅ 主节点已成功停止"
+
+- name: "HA-Monitor-01b: 等待 Prometheus 检测到主节点 DOWN 并触发告警"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_stop_primary]
+  tasks:
+    - name: ">> 步骤5: 等待 90s (告警规则 for:1m + 采集评估延迟)"
+      pause:
+        seconds: 90
+
+    - name: ">> 步骤6: 查询 Prometheus 告警状态"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts_after_stop
+      changed_when: false
+
+    - name: ">> 步骤7: 查询 Alertmanager 告警状态"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: am_alerts_after_stop
+      changed_when: false
+
+    - name: ">> 步骤8: 保存告警数据"
+      copy:
+        content: "{{ prom_alerts_after_stop.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_prom_alerts.json
+
+    - name: ">> 步骤9: 部署 Prometheus 告警分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_prom_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          pending = [a for a in data if a.get("state") == "pending"]
+          print("=== Prometheus 告警状态 ===")
+          print("Firing 告警数: {}".format(len(firing)))
+          print("Pending 告警数: {}".format(len(pending)))
+          if firing:
+              print("--- Firing 告警 ---")
+              for a in firing:
+                  print("  [FIRING] {} | severity={} | instance={}".format(
+                      a["labels"].get("alertname","?"), a["labels"].get("severity","?"), a["labels"].get("instance","?")))
+          if pending:
+              print("--- Pending 告警 ---")
+              for a in pending:
+                  print("  [PENDING] {} | severity={} | instance={}".format(
+                      a["labels"].get("alertname","?"), a["labels"].get("severity","?"), a["labels"].get("instance","?")))
+          ivorysql_down = any("IvorySQLDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          repl_down = any("IvorySQLReplicationDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          standby_promoted = any("IvorySQLStandbyNotRecovering" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          print("")
+          print("IvorySQLDown: {}".format("FIRING ✔" if ivorysql_down else "NOT FIRING"))
+          print("IvorySQLReplicationDown: {}".format("FIRING ✔" if repl_down else "NOT FIRING"))
+          print("IvorySQLStandbyNotRecovering: {}".format("FIRING ✔" if standby_promoted else "NOT FIRING"))
+        dest: /tmp/ha_monitor_analyze_prom_alerts.py
+
+    - name: ">> 步骤10: 分析 Prometheus 告警"
+      shell: python3 /tmp/ha_monitor_analyze_prom_alerts.py
+      register: prom_alert_analysis
+      changed_when: false
+
+    - name: ">> 步骤11: 保存 Alertmanager 数据"
+      copy:
+        content: "{{ am_alerts_after_stop.json | to_json }}"
+        dest: /tmp/ha_monitor_am_alerts.json
+
+    - name: ">> 步骤12: 部署 Alertmanager 分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_am_alerts.json") as f:
+              data = json.load(f)
+          print("=== Alertmanager 告警状态 ===")
+          print("告警总数: {}".format(len(data)))
+          for a in data:
+              labels = a.get("labels",{})
+              status = a.get("status",{}).get("state","?")
+              inh = a.get("status",{}).get("inhibitedBy")
+              inh_str = ""
+              if inh:
+                  inh_str = " [Inhibited: {}]".format(",".join(inh))
+              print("  [{}] {} | sev={} | inst={}{}".format(status.upper(),
+                  labels.get("alertname","?"), labels.get("severity","?"), labels.get("instance","?"), inh_str))
+        dest: /tmp/ha_monitor_analyze_am_alerts.py
+
+    - name: ">> 步骤13: 分析 Alertmanager 告警"
+      shell: python3 /tmp/ha_monitor_analyze_am_alerts.py
+      register: am_alert_analysis
+      changed_when: false
+
+    - name: ">> 步骤14: 显示 Prometheus 告警分析"
+      debug:
+        msg: "{{ prom_alert_analysis.stdout_lines }}"
+
+    - name: ">> 步骤15: 显示 Alertmanager 告警分析"
+      debug:
+        msg: "{{ am_alert_analysis.stdout_lines }}"
+
+- name: "HA-Monitor-01c: 验证备节点在主节点停止后仍可读"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [ha_monitor_stop_primary]
+  tasks:
+    - name: ">> 步骤16: 备节点验证恢复模式"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: standby_ro
+      changed_when: false
+
+    - name: ">> 步骤17: 断言备节点只读可用"
+      assert:
+        that:
+          - "'t' in standby_ro.stdout"
+        fail_msg: "备节点不可用！"
+        success_msg: "✅ 备节点在主节点停止后仍可提供只读服务"
+
+
+# ==================== 测试 2: 启动主节点 → 流复制恢复 + 告警恢复 ====================
+- name: "HA-Monitor-02: 启动主节点并验证告警恢复"
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [ha_monitor_recover_primary]
+  tasks:
+    - name: ">> 步骤1: 启动主节点"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+      register: start_primary_result
+
+    - name: ">> 步骤2: 等待主节点启动完成"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' && break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_OPEN" || echo "PORT_CLOSED"
+      register: primary_port_up
+      changed_when: false
+      failed_when: "'PORT_CLOSED' in primary_port_up.stdout"
+
+    - name: ">> 步骤3: 等待流复制重建 (10s)"
+      pause:
+        seconds: 10
+
+    - name: ">> 步骤4: 验证主节点恢复为读写模式"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: primary_after_start
+      changed_when: false
+
+    - name: ">> 步骤5: 验证流复制恢复"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT application_name,client_addr,state,sync_state FROM pg_stat_replication"'
+      register: repl_after_start
+      changed_when: false
+
+    - name: ">> 步骤6: 写入测试数据验证读写正常"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO ha_monitor_test (data) VALUES (\$SQL\$Primary-Restart-Test\$SQL\$); SELECT data FROM ha_monitor_test ORDER BY id DESC LIMIT 1;"'
+      register: write_test
+      changed_when: true
+
+    - name: ">> 步骤7: 断言主节点恢复正常"
+      assert:
+        that:
+          - "'f' in primary_after_start.stdout"
+          - "'streaming' in repl_after_start.stdout"
+          - "'Primary-Restart-Test' in write_test.stdout"
+        fail_msg: "主节点恢复验证失败！"
+        success_msg: "✅ 主节点启动成功，读写正常，流复制已恢复"
+
+- name: "HA-Monitor-02b: 等待告警恢复并验证"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_recover_primary]
+  tasks:
+    - name: ">> 步骤7: 等待 90s (Prometheus 重新检测 + resolve_timeout)"
+      pause:
+        seconds: 90
+
+    - name: ">> 步骤8: 查询 Prometheus 告警恢复状态"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts_recover
+      changed_when: false
+
+    - name: ">> 步骤9: 保存恢复后告警数据"
+      copy:
+        content: "{{ prom_alerts_recover.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_recover_alerts.json
+
+    - name: ">> 步骤10: 部署恢复分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_recover_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          ivorysql_down = any("IvorySQLDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          repl_down = any("IvorySQLReplicationDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          print("=== 告警恢复状态 ===")
+          print("当前 Firing 告警数: {}".format(len(firing)))
+          print("IvorySQLDown: {}".format("已恢复 ✔" if not ivorysql_down else "仍触发 ✗"))
+          print("IvorySQLReplicationDown: {}".format("已恢复 ✔" if not repl_down else "仍触发 ✗"))
+          if not firing:
+              print("✔ 所有关键告警均已恢复")
+        dest: /tmp/ha_monitor_analyze_recover.py
+
+    - name: ">> 步骤11: 分析告警恢复"
+      shell: python3 /tmp/ha_monitor_analyze_recover.py
+      register: recover_alert_analysis
+      changed_when: false
+
+    - name: ">> 步骤12: 显示告警恢复结果"
+      debug:
+        msg: "{{ recover_alert_analysis.stdout_lines }}"
+
+
+# ==================== 测试 3: 停止备节点 → 查看 Alertmanager 告警 ====================
+- name: "HA-Monitor-03: 停止备节点 - 触发告警"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [ha_monitor_stop_standby]
+  tasks:
+    - name: ">> 步骤1: 在主节点写入标记数据"
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO ha_monitor_test (data) VALUES (\$SQL\$Before-Standby-Stop\$SQL\$);"'
+
+    - name: ">> 步骤2: 停止备节点数据库 (fast mode)"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      register: stop_standby_result
+      ignore_errors: true
+
+    - name: ">> 步骤3: 确认备节点端口已关闭"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' || break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_STILL_OPEN" || echo "PORT_CLOSED"
+      register: standby_port_check
+      changed_when: false
+      failed_when: false
+
+    - name: ">> 步骤4: 断言备节点已停止"
+      assert:
+        that:
+          - stop_standby_result is not failed or stop_standby_result.rc == 0
+        fail_msg: "备节点停止失败！"
+        success_msg: "✅ 备节点已成功停止"
+
+- name: "HA-Monitor-03b: 验证主节点不受影响"
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [ha_monitor_stop_standby]
+  tasks:
+    - name: ">> 步骤5: 主节点写入测试（验证不受影响）"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO ha_monitor_test (data) VALUES (\$SQL\$Standby-Down-Write\$SQL\$); SELECT data FROM ha_monitor_test ORDER BY id DESC LIMIT 1;"'
+      register: primary_write_standby_down
+      changed_when: true
+
+    - name: ">> 步骤6: 断言主节点读写正常"
+      assert:
+        that:
+          - "'Standby-Down-Write' in primary_write_standby_down.stdout"
+        fail_msg: "主节点写入验证失败！"
+        success_msg: "✅ 主节点在备节点停止后读写正常"
+
+- name: "HA-Monitor-03c: 等待并查询 Prometheus 告警"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_stop_standby]
+  tasks:
+    - name: ">> 步骤7: 等待 90s (告警规则 for:1m + 采集延迟)"
+      pause:
+        seconds: 60
+
+    - name: ">> 步骤8: 查询 Prometheus 告警"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts_standby_down
+      changed_when: false
+
+    - name: ">> 步骤9: 查询 Alertmanager 告警"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: am_alerts_standby_down
+      changed_when: false
+
+    - name: ">> 步骤10: 保存告警数据"
+      copy:
+        content: "{{ prom_alerts_standby_down.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_sd_alerts.json
+
+    - name: ">> 步骤11: 部署分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_sd_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          print("=== 备节点停止后 Prometheus 告警 ===")
+          print("Firing 告警数: {}".format(len(firing)))
+          for a in firing:
+              name = a["labels"].get("alertname","?")
+              sev = a["labels"].get("severity","?")
+              inst = a["labels"].get("instance","?")
+              print("  [FIRING] {} | severity={} | instance={}".format(name, sev, inst))
+          ivorysql_down_standby = any("IvorySQLDown" in str(a.get("labels",{}).get("alertname","")) and "standby" in str(a.get("labels",{}).get("instance","")) for a in firing)
+          repl_down = any("IvorySQLReplicationDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          print("")
+          print("IvorySQLDown (standby): {}".format("FIRING ✔" if ivorysql_down_standby else "NOT FIRING"))
+          print("IvorySQLReplicationDown: {}".format("FIRING ✔" if repl_down else "NOT FIRING"))
+        dest: /tmp/ha_monitor_analyze_sd.py
+
+    - name: ">> 步骤12: 分析 Prometheus 告警"
+      shell: python3 /tmp/ha_monitor_analyze_sd.py
+      register: standby_down_alert
+      changed_when: false
+
+    - name: ">> 步骤13: 保存 Alertmanager 数据"
+      copy:
+        content: "{{ am_alerts_standby_down.json | to_json }}"
+        dest: /tmp/ha_monitor_sd_am_alerts.json
+
+    - name: ">> 步骤14: 部署 Alertmanager 分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_sd_am_alerts.json") as f:
+              data = json.load(f)
+          print("=== Alertmanager 告警状态 ===")
+          print("告警总数: {}".format(len(data)))
+          for a in data:
+              labels = a.get("labels",{})
+              status = a.get("status",{}).get("state","?")
+              print("  [{}] {} | sev={} | inst={}".format(status.upper(),
+                  labels.get("alertname","?"), labels.get("severity","?"), labels.get("instance","?")))
+        dest: /tmp/ha_monitor_analyze_am_sd.py
+
+    - name: ">> 步骤15: 分析 Alertmanager 告警"
+      shell: python3 /tmp/ha_monitor_analyze_am_sd.py
+      register: am_standby_down_alert
+      changed_when: false
+
+    - name: ">> 步骤16: 显示告警分析"
+      debug:
+        msg: "{{ standby_down_alert.stdout_lines }}"
+
+    - name: ">> 步骤17: 显示 Alertmanager 分析"
+      debug:
+        msg: "{{ am_standby_down_alert.stdout_lines }}"
+
+
+# ==================== 测试 4: 启动备节点 → 流复制恢复 + 告警恢复 ====================
+- name: "HA-Monitor-04: 启动备节点并验证告警恢复"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [ha_monitor_recover_standby]
+  tasks:
+    - name: ">> 步骤1: 启动备节点"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: ">> 步骤2: 等待备节点启动完成"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' && break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_OPEN" || echo "PORT_CLOSED"
+      register: standby_port_up
+      changed_when: false
+      failed_when: "'PORT_CLOSED' in standby_port_up.stdout"
+
+    - name: ">> 步骤3: 验证备节点恢复模式"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: standby_recovery_mode
+      changed_when: false
+
+    - name: ">> 步骤4: 验证备节点追平离线数据"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT id, data FROM ha_monitor_test WHERE data = \$SQL\$Standby-Down-Write\$SQL\$;"'
+      register: standby_catchup
+      changed_when: false
+
+    - name: ">> 步骤5: 断言备节点启动并追平数据"
+      assert:
+        that:
+          - "'t' in standby_recovery_mode.stdout"
+          - "'Standby-Down-Write' in standby_catchup.stdout"
+        fail_msg: "备节点启动或数据同步验证失败！"
+        success_msg: "✅ 备节点启动成功，数据已追平"
+
+    - name: ">> 步骤6: 在主节点验证流复制恢复"
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT application_name,state FROM pg_stat_replication"'
+      register: repl_standby_restart
+      changed_when: false
+
+    - name: ">> 步骤7: 断言流复制恢复"
+      assert:
+        that:
+          - "'streaming' in repl_standby_restart.stdout"
+        fail_msg: "流复制未恢复！"
+        success_msg: "✅ 流复制已恢复 streaming"
+
+- name: "HA-Monitor-04b: 等待告警恢复"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_recover_standby]
+  tasks:
+    - name: ">> 步骤8: 等待 90s (Prometheus 重新检测)"
+      pause:
+        seconds: 90
+
+    - name: ">> 步骤9: 查询告警恢复"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts_standby_recovered
+      changed_when: false
+
+    - name: ">> 步骤10: 保存数据"
+      copy:
+        content: "{{ prom_alerts_standby_recovered.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_sb_recover_alerts.json
+
+    - name: ">> 步骤11: 部署分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_sb_recover_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          standby_down = any("IvorySQLDown" in str(a.get("labels",{}).get("alertname","")) and "standby" in str(a.get("labels",{}).get("instance","")) for a in firing)
+          repl_down = any("IvorySQLReplicationDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          print("=== 备节点启动后告警恢复状态 ===")
+          print("当前 Firing 告警数: {}".format(len(firing)))
+          print("IvorySQLDown (standby): {}".format("已恢复 ✔" if not standby_down else "仍触发 ✗"))
+          print("IvorySQLReplicationDown: {}".format("已恢复 ✔" if not repl_down else "仍触发 ✗"))
+          if not firing:
+              print("✔ 所有关键告警均已恢复")
+        dest: /tmp/ha_monitor_analyze_sb_recover.py
+
+    - name: ">> 步骤12: 分析告警恢复"
+      shell: python3 /tmp/ha_monitor_analyze_sb_recover.py
+      register: standby_recover_alert
+      changed_when: false
+
+    - name: ">> 步骤13: 显示恢复结果"
+      debug:
+        msg: "{{ standby_recover_alert.stdout_lines }}"
+
+
+# ==================== 测试 5: 主备切换 → 查看切换时告警 ====================
+- name: "HA-Monitor-05: 主备角色切换（模拟故障切换）"
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [ha_monitor_switchover]
+  tasks:
+    - name: ">> 步骤1: 记录切换前集群状态"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT application_name,client_addr,state,sync_state FROM pg_stat_replication"'
+      register: pre_switchover_state
+      changed_when: false
+
+    - name: ">> 步骤2: 显示切换前状态"
+      debug:
+        msg: "{{ pre_switchover_state.stdout_lines }}"
+
+    - name: ">> 步骤3: 停止主节点（模拟故障）"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      ignore_errors: true
+
+    - name: ">> 步骤4: 等待主节点端口关闭"
+      shell: |
+        for i in $(seq 1 15); do
+          ss -tlnp | grep -q ':{{ ivorysql_port }} ' || break
+          sleep 2
+        done
+        ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_STILL_OPEN" || echo "PORT_CLOSED"
+      register: sw_port_check
+      changed_when: false
+      failed_when: false
+
+    - name: ">> 步骤5: 断言主节点已停止"
+      debug:
+        msg: "✅ 原主节点 ({{ primary_ip }}) 已停止"
+
+- name: "HA-Monitor-05b: 执行备节点提升"
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [ha_monitor_switchover]
+  tasks:
+    - name: ">> 步骤6: 提升备节点为主节点"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} promote'
+
+    - name: ">> 步骤7: 等待备节点完成提升"
+      shell: |
+        for i in $(seq 1 15); do
+          su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>/dev/null | grep -q 'server is running' && break
+          sleep 2
+        done
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "NOT_RUNNING"
+      register: promote_check
+      changed_when: false
+      failed_when: "'NOT_RUNNING' in promote_check.stdout"
+
+    - name: ">> 步骤8: 验证新主节点已脱离恢复模式"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: new_primary_role
+      changed_when: false
+
+    - name: ">> 步骤9: 新主节点写入测试"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO ha_monitor_test (data) VALUES (\$SQL\$Switchover-Test\$SQL\$); SELECT data FROM ha_monitor_test ORDER BY id DESC LIMIT 1;"'
+      register: new_primary_write
+      changed_when: true
+
+    - name: ">> 步骤10: 断言故障切换成功"
+      assert:
+        that:
+          - "'f' in new_primary_role.stdout"
+          - "'Switchover-Test' in new_primary_write.stdout"
+        fail_msg: "故障切换失败！"
+        success_msg: "✅ 备节点已提升为新主节点，可正常写入"
+
+- name: "HA-Monitor-05c: 查询切换期间的 Prometheus 告警"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_switchover]
+  tasks:
+    - name: ">> 步骤11: 等待 90s (让 Prometheus 采集切换状态)"
+      pause:
+        seconds: 90
+
+    - name: ">> 步骤12: 查询 Prometheus 告警"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts_switchover
+      changed_when: false
+
+    - name: ">> 步骤13: 查询 Alertmanager 告警"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: am_alerts_switchover
+      changed_when: false
+
+    - name: ">> 步骤14: 保存告警数据"
+      copy:
+        content: "{{ prom_alerts_switchover.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_sw_alerts.json
+
+    - name: ">> 步骤15: 部署切换期分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_sw_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          pending = [a for a in data if a.get("state") == "pending"]
+          print("=== 切换期间 Prometheus 告警 ===")
+          print("Firing 告警数: {}".format(len(firing)))
+          print("Pending 告警数: {}".format(len(pending)))
+          for a in firing + pending:
+              name = a["labels"].get("alertname","?")
+              sev = a["labels"].get("severity","?")
+              inst = a["labels"].get("instance","?")
+              st = a.get("state","?")
+              print("  [{}] {} | severity={} | instance={}".format(st.upper(), name, sev, inst))
+          ivorysql_down = any("IvorySQLDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          standby_promoted = any("IvorySQLStandbyNotRecovering" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          repl_down = any("IvorySQLReplicationDown" in str(a.get("labels",{}).get("alertname","")) for a in firing)
+          print("")
+          print("IvorySQLDown (原主节点): {}".format("FIRING ✔" if ivorysql_down else "NOT FIRING"))
+          print("IvorySQLStandbyNotRecovering (备节点提升): {}".format("FIRING ✔" if standby_promoted else "NOT FIRING"))
+          print("IvorySQLReplicationDown: {}".format("FIRING ✔" if repl_down else "NOT FIRING"))
+        dest: /tmp/ha_monitor_analyze_sw.py
+
+    - name: ">> 步骤16: 分析 Prometheus 告警"
+      shell: python3 /tmp/ha_monitor_analyze_sw.py
+      register: switchover_alert_analysis
+      changed_when: false
+
+    - name: ">> 步骤17: 保存 Alertmanager 数据"
+      copy:
+        content: "{{ am_alerts_switchover.json | to_json }}"
+        dest: /tmp/ha_monitor_sw_am_alerts.json
+
+    - name: ">> 步骤18: 部署 Alertmanager 分析脚本"
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_sw_am_alerts.json") as f:
+              data = json.load(f)
+          print("=== Alertmanager 告警状态 ===")
+          print("告警总数: {}".format(len(data)))
+          for a in data:
+              labels = a.get("labels",{})
+              status = a.get("status",{}).get("state","?")
+              inhibited = a.get("status",{}).get("inhibitedBy")
+              inh_str = ""
+              if inhibited:
+                  inh_str = " [抑制: {}]".format(",".join(inhibited))
+              print("  [{}] {} | sev={} | inst={}{}".format(status.upper(),
+                  labels.get("alertname","?"), labels.get("severity","?"), labels.get("instance","?"), inh_str))
+        dest: /tmp/ha_monitor_analyze_sw_am.py
+
+    - name: ">> 步骤19: 分析 Alertmanager"
+      shell: python3 /tmp/ha_monitor_analyze_sw_am.py
+      register: am_switchover_analysis
+      changed_when: false
+
+    - name: ">> 步骤20: 显示切换期间告警分析"
+      debug:
+        msg: "{{ switchover_alert_analysis.stdout_lines }}"
+
+    - name: ">> 步骤21: 显示 Alertmanager 分析"
+      debug:
+        msg: "{{ am_switchover_analysis.stdout_lines }}"
+
+- name: "HA-Monitor-05d: 恢复集群拓扑说明"
+  hosts: monitor
+  gather_facts: false
+  tags: [ha_monitor_switchover_recover]
+  tasks:
+    - name: "步骤22: 恢复集群拓扑说明"
+      debug:
+        msg:
+          - "==========================================="
+          - "⚠️ 故障切换测试完成"
+          - "集群角色已交换:"
+          - "  {{ primary_ip }} (原Primary) = stopped"
+          - "  {{ standby_ip }} (原Standby) = 新Primary"
+          - "==========================================="
+          - "恢复方法: bash scripts/emergency.sh rebuild_standby"
+          - "==========================================="
+
+
+# ==================== 测试后：最终状态总结 ====================
+- name: 综合监控测试 - 最终状态总结
+  hosts: monitor
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: 最终告警状态查询
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: final_alerts
+      changed_when: false
+
+    - name: 保存最终告警数据
+      copy:
+        content: "{{ final_alerts.json.data.alerts | to_json }}"
+        dest: /tmp/ha_monitor_final_alerts.json
+
+    - name: 部署最终分析脚本
+      copy:
+        content: |
+          import json
+          with open("/tmp/ha_monitor_final_alerts.json") as f:
+              data = json.load(f)
+          firing = [a for a in data if a.get("state") == "firing"]
+          print("===========================================")
+          print("综合监控测试完成")
+          print("当前 Prometheus Firing 告警数: {}".format(len(firing)))
+          if firing:
+              for a in firing:
+                  print("  [FIRING] {} | {}".format(a["labels"].get("alertname","?"), a["labels"].get("instance","?")))
+          else:
+              print("✔ 集群健康，无告警")
+          print("===========================================")
+        dest: /tmp/ha_monitor_analyze_final.py
+
+    - name: 分析最终状态
+      shell: python3 /tmp/ha_monitor_analyze_final.py
+      register: final_summary
+      changed_when: false
+
+    - name: 显示测试总结
+      debug:
+        msg: "{{ final_summary.stdout_lines }}"

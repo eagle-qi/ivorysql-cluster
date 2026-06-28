@@ -1,0 +1,108 @@
+# ============================================================
+# Prometheus 告警规则 - IvorySQL 集群
+# ============================================================
+groups:
+  - name: ivorysql_cluster
+    rules:
+      # -------- 数据库存活 --------
+      - alert: IvorySQLDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "IvorySQL {{ '{{ $labels.instance }}' }} 已停止"
+          description: "实例 {{ '{{ $labels.instance }}' }} 已停止运行超过 1 分钟"
+
+      # -------- 备节点恢复状态 --------
+      # pg_replication_is_replica: 1=备库恢复中, 0=已脱离恢复模式(提升为主)
+      - alert: IvorySQLStandbyNotRecovering
+        expr: pg_replication_is_replica{instance="ivorysql-standby"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "备节点 {{ '{{ $labels.instance }}' }} 已提升为主节点"
+          description: "备节点晋升检查：pg_replication_is_replica=0，请确认是否发生主备切换"
+
+      # -------- 连接数过高 --------
+      - alert: IvorySQLHighConnections
+        expr: pg_stat_database_numbackends / pg_settings_max_connections * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "连接数使用率 > 80% ({{ '{{ $value | humanize }}' }}%)"
+          description: "实例 {{ '{{ $labels.instance }}' }} 当前连接数占比过高"
+
+      - alert: IvorySQLMaxConnections
+        expr: pg_stat_database_numbackends / pg_settings_max_connections * 100 > 95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "连接数使用率 > 95%，即将耗尽！"
+          description: "实例 {{ '{{ $labels.instance }}' }} 连接数即将达到 max_connections"
+
+      # -------- 流复制延迟 (主节点视角 LSN 字节差) --------
+      # pg_stat_replication_pg_wal_lsn_diff 反映主节点 WAL 与备节点确认位的字节差
+      - alert: IvorySQLReplicationLag
+        expr: pg_stat_replication_pg_wal_lsn_diff{state="streaming"} > 104857600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "流复制延迟 > 100MB LSN ({{ '{{ $value | humanize }}' }} bytes)"
+          description: "主节点 WAL LSN 差 > 100MB，备节点复制滞后"
+
+      - alert: IvorySQLReplicationLagCritical
+        expr: pg_stat_replication_pg_wal_lsn_diff{state="streaming"} > 1073741824
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "流复制延迟 > 1GB LSN ({{ '{{ $value | humanize }}' }} bytes)"
+          description: "主节点 WAL LSN 差 > 1GB，复制延迟严重，备节点数据严重滞后"
+
+      # -------- 流复制中断 --------
+      # 主节点 pg_stat_replication 中 state="streaming" 消失即表示流复制中断
+      # 使用 absent() 检测，硬编码 instance 解决 absent() 无标签问题
+      - alert: IvorySQLReplicationDown
+        expr: absent(pg_stat_replication_pg_current_wal_lsn_bytes{state="streaming"})
+        for: 2m
+        labels:
+          severity: critical
+          instance: ivorysql-primary
+        annotations:
+          summary: "流复制已中断"
+          description: "主节点上未检测到 streaming 状态的流复制连接，备节点可能已宕机"
+
+      # -------- 缓存命中率过低 --------
+      - alert: IvorySQLLowCacheHitRate
+        expr: rate(pg_stat_database_blks_hit[5m]) / (rate(pg_stat_database_blks_hit[5m]) + rate(pg_stat_database_blks_read[5m])) * 100 < 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "缓存命中率 < 90% ({{ '{{ $value | humanize }}' }}%)"
+          description: "实例 {{ '{{ $labels.instance }}' }} shared_buffers 可能不足"
+
+      # -------- 事务回滚率过高 --------
+      - alert: IvorySQLHighRollbackRate
+        expr: rate(pg_stat_database_xact_rollback[5m]) / (rate(pg_stat_database_xact_commit[5m]) + rate(pg_stat_database_xact_rollback[5m])) * 100 > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "事务回滚率 > 10%"
+          description: "实例 {{ '{{ $labels.instance }}' }} 存在大量回滚事务"
+
+      # -------- 数据库活跃度 --------
+      - alert: IvorySQLDiskUsageHigh
+        expr: (pg_stat_database_tup_fetched - pg_stat_database_tup_fetched offset 1h) > 1000000
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "数据库活跃度较高"
+          description: "实例 {{ '{{ $labels.instance }}' }} 过去 1 小时读取行数 > 100 万"

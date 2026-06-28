@@ -1,0 +1,174 @@
+#!/bin/bash
+# ============================================================
+# IvorySQL 全量备份脚本 (pg_basebackup)
+# 由 Ansible 自动生成 — 模板: pg_basebackup.sh.j2
+# 目标主机: {{ inventory_hostname }}
+# 角色: {{ 'Primary' if inventory_hostname in groups['ivorysql_primary'] else 'Standby' }}
+# ============================================================
+#
+# 功能:
+#   1. 使用 pg_basebackup 生成压缩 tar 格式全量备份
+#   2. 自动清理超过保留天数的旧备份
+#   3. 输出备份摘要 (大小、耗时、LSN 位置)
+#
+# 调用方式:
+#   bash pg_basebackup.sh [--no-cleanup]
+#
+# Cron 调度: 每周日凌晨 {{ backup_cron_hour }}:{{ '%02d' | format(backup_cron_minute) }}
+#   (备节点: {{ backup_standby_cron_hour }}:{{ '%02d' | format(backup_cron_minute) }})
+# ============================================================
+
+set -euo pipefail
+
+# ---- 配置 (由 Ansible 模板渲染) ----
+export PATH="{{ ivorysql_bin_dir }}:$PATH"
+PSQL_BIN="{{ ivorysql_bin_dir }}/psql"
+PG_CTL_BIN="{{ ivorysql_bin_dir }}/pg_ctl"
+BACKUP_DIR="{{ backup_full_dir }}"
+WAL_DIR="{{ backup_wal_dir }}"
+PG_HOST="{{ backup_source_host }}"
+PG_PORT="{{ ivorysql_port }}"
+PG_USER="{{ backup_connect_user }}"
+RETENTION_DAYS={{ backup_retention_days }}
+BACKUP_SCRIPT="{{ backup_base_dir }}/pg_basebackup.sh"
+LOG_FILE="{{ backup_base_dir }}/backup.log"
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+BACKUP_NAME="ivorysql_full_${TIMESTAMP}"
+BACKUP_PATH="${BACKUP_DIR}/${BACKUP_NAME}"
+
+# 本脚本必须以 ivorysql 用户执行 (由外层 su - ivorysql -c 传入)
+# 这里直接使用 psql/pg_basebackup 而不包装 su, 避免嵌套认证失败
+
+# ---- 日志函数 ----
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "${LOG_FILE}"
+}
+
+# ---- 错误处理 ----
+error_exit() {
+    log "ERROR: $1"
+    log "备份失败 — 清理不完整备份目录: ${BACKUP_PATH}"
+    rm -rf "${BACKUP_PATH}" 2>/dev/null || true
+    exit 1
+}
+
+# ---- 确认备份目录存在 ----
+mkdir -p "${BACKUP_DIR}" "${WAL_DIR}"
+
+log "============================================================"
+log "开始 IvorySQL 全量备份 (pg_basebackup)"
+log "  目标主机: {{ inventory_hostname }} ({{ 'Primary' if inventory_hostname in groups['ivorysql_primary'] else 'Standby' }})"
+log "  备份名称: ${BACKUP_NAME}"
+log "  备份路径: ${BACKUP_PATH}"
+log "============================================================"
+
+# ---- 检测哪个 pg_basebackup 版本可用 ----
+if command -v pg_basebackup &>/dev/null; then
+    BIN_BASEBACKUP="pg_basebackup"
+elif [ -f "{{ ivorysql_bin_dir }}/pg_basebackup" ]; then
+    BIN_BASEBACKUP="{{ ivorysql_bin_dir }}/pg_basebackup"
+else
+    error_exit "pg_basebackup 命令未找到 (检查 {{ ivorysql_bin_dir }}/pg_basebackup)"
+fi
+log "pg_basebackup 路径: ${BIN_BASEBACKUP}"
+log "pg_basebackup 版本: $(${BIN_BASEBACKUP} --version 2>&1 | head -1)"
+
+# ---- 验证数据库可连接 ----
+log "验证数据库连接..."
+if ! ${PSQL_BIN} -h ${PG_HOST} -p ${PG_PORT} -U ${PG_USER} -d postgres -c 'SELECT 1' > /dev/null 2>&1; then
+    error_exit "无法连接到 ${PG_HOST}:${PG_PORT}, 检查数据库状态"
+fi
+log "数据库连接正常"
+
+# ---- 记录备份前 LSN 位置 (用于恢复参考) ----
+log "记录备份前 WAL LSN 位置..."
+START_TIME=$(date +%s)
+PRE_LSN=$(${PSQL_BIN} -h ${PG_HOST} -p ${PG_PORT} -U ${PG_USER} -d postgres -tAc 'SELECT pg_current_wal_lsn()' 2>/dev/null || echo "unknown")
+log "当前 WAL LSN: ${PRE_LSN}"
+
+# ---- 执行 pg_basebackup ----
+# 参数说明:
+#   -F t        : tar 格式输出 (生成 base.tar 和 pg_wal.tar)
+#   -z          : gzip 压缩
+#   -P          : 显示进度
+#   -R          : 生成 standby.signal/primary_conninfo (方便直接用于恢复)
+#   -X stream   : 流式传输 WAL (备份期间需要的 WAL 实时传输)
+#   -h/-p/-U    : 连接参数
+#   -D          : 目标目录
+log "执行 pg_basebackup ... (这可能需要几分钟)"
+if ${BIN_BASEBACKUP} \
+    -F t -z -P \
+    -R \
+    -X stream \
+    -h ${PG_HOST} \
+    -p ${PG_PORT} \
+    -U ${PG_USER} \
+    -D ${BACKUP_PATH} 2>&1 | tee -a "${LOG_FILE}"; then
+    log "pg_basebackup 执行成功"
+else
+    error_exit "pg_basebackup 执行失败 (退出码: $?)"
+fi
+
+END_TIME=$(date +%s)
+ELAPSED=$((END_TIME - START_TIME))
+
+# ---- 备份后验证 ----
+POST_LSN=$(${PSQL_BIN} -h ${PG_HOST} -p ${PG_PORT} -U ${PG_USER} -d postgres -tAc 'SELECT pg_current_wal_lsn()' 2>/dev/null || echo "unknown")
+
+# 记录备份文件列表和大小
+log "备份文件列表:"
+ls -lh "${BACKUP_PATH}"/ | tee -a "${LOG_FILE}"
+
+# 计算备份总大小
+BACKUP_SIZE=$(du -sh "${BACKUP_PATH}" 2>/dev/null | cut -f1)
+log "备份总大小: ${BACKUP_SIZE}"
+
+# ---- 生成备份元数据文件 ----
+cat > "${BACKUP_DIR}/${BACKUP_NAME}.meta" << EOF
+# IvorySQL 全量备份元数据
+backup_name=${BACKUP_NAME}
+backup_path=${BACKUP_PATH}
+host={{ inventory_hostname }}
+role={{ 'Primary' if inventory_hostname in groups['ivorysql_primary'] else 'Standby' }}
+timestamp=${TIMESTAMP}
+start_time=$(date -d @${START_TIME} '+%Y-%m-%d %H:%M:%S')
+end_time=$(date -d @${END_TIME} '+%Y-%m-%d %H:%M:%S')
+elapsed_seconds=${ELAPSED}
+backup_size=${BACKUP_SIZE}
+wal_lsn_before=${PRE_LSN}
+wal_lsn_after=${POST_LSN}
+pg_basebackup_version=$(${BIN_BASEBACKUP} --version 2>&1 | head -1)
+EOF
+
+# ---- 输出摘要 ----
+log ""
+log "============================================================"
+log "  ✅ 全量备份完成"
+log "  备份名称:    ${BACKUP_NAME}"
+log "  备份路径:    ${BACKUP_PATH}"
+log "  备份大小:    ${BACKUP_SIZE}"
+log "  耗时:        ${ELAPSED} 秒 ($((ELAPSED / 60)) 分钟)"
+log "  备份前 LSN:  ${PRE_LSN}"
+log "  备份后 LSN:  ${POST_LSN}"
+log "  元数据文件:  ${BACKUP_DIR}/${BACKUP_NAME}.meta"
+log "============================================================"
+
+# ---- 清理过期备份 ----
+if [ "${1:-}" != "--no-cleanup" ]; then
+    log "清理超过 ${RETENTION_DAYS} 天前的旧备份..."
+    OLD_BACKUPS=$(find "${BACKUP_DIR}" -maxdepth 1 -type d -name "ivorysql_full_*" -mtime +${RETENTION_DAYS} 2>/dev/null)
+    if [ -n "${OLD_BACKUPS}" ]; then
+        echo "${OLD_BACKUPS}" | while read -r old_dir; do
+            log "  删除旧备份: $(basename "${old_dir}")"
+            rm -rf "${old_dir}"
+            # 同时删除对应的 .meta 文件
+            rm -f "${old_dir}.meta" 2>/dev/null || true
+        done
+        log "旧备份清理完成"
+    else
+        log "  没有需要清理的旧备份 (保留 ${RETENTION_DAYS} 天内的备份)"
+    fi
+fi
+
+log "备份脚本执行完毕"
+exit 0

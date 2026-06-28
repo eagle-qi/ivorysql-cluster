@@ -1,0 +1,135 @@
+---
+# ============================================================
+# Playbook: cleanup_monitor.yml
+# 完全清除 192.168.1.200 上 Docker 监控栈配置和数据
+# 用法:
+#   ansible-playbook -i inventory.ini playbooks/cleanup_monitor.yml
+# ============================================================
+
+- name: 1. 停止并移除所有监控容器
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 停止所有监控容器 (docker compose down)
+      shell: |
+        if [ -f /opt/monitor/docker-compose.yml ]; then
+          cd /opt/monitor && docker compose down --remove-orphans --volumes 2>/dev/null || true
+        else
+          echo "No docker-compose.yml found, skipping compose down"
+        fi
+      register: compose_down
+      changed_when: false
+      failed_when: false
+
+    - name: 强制停止所有运行中的容器
+      shell: |
+        docker ps -q 2>/dev/null | xargs -r docker stop 2>/dev/null || true
+        docker ps -aq 2>/dev/null | xargs -r docker rm -f 2>/dev/null || true
+      register: container_cleanup
+      changed_when: false
+      failed_when: false
+
+    - name: 确认容器已清空
+      shell: |
+        docker ps -a --format '{{"{{"}}.Names{{"}}"}}' | wc -l
+      register: remaining_containers
+      changed_when: false
+      failed_when: false
+
+    - name: 显示清理结果
+      debug:
+        msg: "剩余容器数: {{ remaining_containers.stdout }} (预期: 0)"
+
+- name: 2. 删除 Docker 数据卷
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 删除 Prometheus 数据卷
+      shell: docker volume rm monitor_prometheus_data 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+    - name: 删除 Grafana 数据卷
+      shell: docker volume rm monitor_grafana_data 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+    - name: 删除其他残留卷
+      shell: docker volume ls -q | xargs -r docker volume rm 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+    - name: 清理 Docker 网络
+      shell: |
+        docker network ls --format '{{"{{"}}.Name{{"}}"}}' 2>/dev/null | grep -v 'bridge\|host\|none' | xargs -r docker network rm 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 3. 删除监控配置目录
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 删除 /opt/monitor 目录
+      file:
+        path: /opt/monitor
+        state: absent
+
+    - name: 删除 /tmp 下的监控分析脚本残留
+      shell: rm -f /tmp/ha_monitor_*.py /tmp/ha_monitor_*.json 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 4. 删除 Docker 镜像 (可选，加速后续重新部署)
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 列出监控相关镜像
+      shell: |
+        docker images --format '{{"{{"}}.Repository{{"}}"}}:{{"{{"}}.Tag{{"}}"}}' 2>/dev/null | grep -E 'prom/|grafana|node-exporter|postgres-exporter' || echo "NO_MONITOR_IMAGES"
+      register: monitor_images
+      changed_when: false
+      failed_when: false
+
+    - name: 删除监控相关 Docker 镜像
+      shell: |
+        docker rmi -f $(docker images -q 'prom/*' 2>/dev/null) 2>/dev/null || true
+        docker rmi -f $(docker images -q 'grafana/*' 2>/dev/null) 2>/dev/null || true
+        docker rmi -f $(docker images -q 'prom/node-exporter:*' 2>/dev/null) 2>/dev/null || true
+        docker rmi -f $(docker images -q 'prometheuscommunity/postgres-exporter:*' 2>/dev/null) 2>/dev/null || true
+      register: image_cleanup
+      changed_when: false
+      failed_when: false
+
+    - name: 清理 Docker 系统 (dangling)
+      shell: docker system prune -f 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 5. 最终验证
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 检查清理结果
+      shell: |
+        echo "=== {{ inventory_hostname }} 监控清理验证 ==="
+        echo ""
+        echo "[容器]"
+        docker ps -a 2>/dev/null | grep -v "CONTAINER ID" | wc -l | xargs echo "  容器总数:"
+        echo ""
+        echo "[目录]"
+        if [ -d "/opt/monitor" ]; then echo "  ✗ /opt/monitor 仍存在"; else echo "  ✓ /opt/monitor 已删除"; fi
+        echo ""
+        echo "[数据卷]"
+        docker volume ls | grep monitor || echo "  无 monitor 相关卷"
+        echo ""
+        echo "[镜像]"
+        docker images --format '{{"{{"}}.Repository{{"}}"}}:{{"{{"}}.Tag{{"}}"}}' 2>/dev/null | grep -E 'prom/|grafana|node-exporter|postgres-exporter' | head -5 || echo "  无监控相关镜像"
+        echo ""
+        echo "=== 清理完成 ==="
+      register: verify
+      changed_when: false
+      failed_when: false
+
+    - name: 显示验证结果
+      debug:
+        msg: "{{ verify.stdout_lines }}"

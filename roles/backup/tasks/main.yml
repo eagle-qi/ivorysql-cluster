@@ -1,0 +1,170 @@
+---
+# ============================================================
+# Role: backup
+# IvorySQL 全量备份部署 — pg_basebackup + WAL 归档
+# 适配主节点和备节点
+# ============================================================
+
+# ---- 1. 创建备份目录结构 ----
+- name: 创建备份根目录
+  file:
+    path: "{{ backup_base_dir }}"
+    state: directory
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0750'
+
+- name: 创建全量备份目录
+  file:
+    path: "{{ backup_full_dir }}"
+    state: directory
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0750'
+
+- name: 创建 WAL 归档目录
+  file:
+    path: "{{ backup_wal_dir }}"
+    state: directory
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0750'
+
+# ---- 2. 部署全量备份脚本 ----
+- name: 部署 pg_basebackup 全量备份脚本
+  template:
+    src: pg_basebackup.sh.j2
+    dest: "{{ backup_base_dir }}/pg_basebackup.sh"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0750'
+
+# ---- 3. 部署 WAL 归档清理脚本 ----
+- name: 部署 WAL 归档清理脚本
+  template:
+    src: wal_archive_cleanup.sh.j2
+    dest: "{{ backup_base_dir }}/wal_archive_cleanup.sh"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0750'
+
+# ---- 4. 验证 pg_basebackup 工具存在 ----
+- name: 验证 pg_basebackup 工具可用
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_basebackup --version'
+  register: basebackup_version
+  changed_when: false
+
+- name: 显示 pg_basebackup 版本
+  debug:
+    msg: "{{ inventory_hostname }} pg_basebackup: {{ basebackup_version.stdout }}"
+
+# ---- 5. 配置 WAL 归档 (仅主节点) ----
+# archive_mode 变更需要重启，仅在主节点启用
+- name: 检查当前 postgresql.conf 中 archive_mode 是否已配置
+  shell: grep -c '^archive_mode\s*=' {{ ivorysql_data_dir }}/postgresql.conf || echo 0
+  register: archive_mode_configured
+  changed_when: false
+
+- name: 配置主节点 postgresql.conf 追加 WAL 归档参数
+  blockinfile:
+    path: "{{ ivorysql_data_dir }}/postgresql.conf"
+    block: |
+      # ===== 备份: WAL 归档配置 (Ansible 自动管理) =====
+      archive_mode = {{ archive_mode }}
+      archive_command = 'test ! -f {{ backup_wal_dir }}/%f && cp %p {{ backup_wal_dir }}/%f'
+      archive_timeout = {{ archive_timeout }}
+    marker: "# {mark} ANSIBLE MANAGED BLOCK (wal-archive)"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0600'
+  when: inventory_hostname in groups['ivorysql_primary']
+  notify: restart ivorysql for archive
+
+# ---- 6. 给复制用户授予 replication 权限 (确认存在) ----
+- name: 确认复制用户存在
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -tc "SELECT 1 FROM pg_roles WHERE rolname='\''{{ replication_user }}'\''"' | grep -q 1
+  register: repl_user_exists
+  failed_when: repl_user_exists.rc != 0
+  changed_when: false
+
+- name: 确认复制用户有 replication 权限
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -tc "SELECT rolreplication FROM pg_roles WHERE rolname='\''{{ replication_user }}'\''"' | grep -q t
+  register: repl_perm_check
+  changed_when: false
+  failed_when: false
+
+- name: 修复复制用户权限 (如缺少 replication)
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "ALTER ROLE {{ replication_user }} WITH REPLICATION"'
+  when: repl_perm_check.rc != 0
+  changed_when: true
+
+# ---- 7. pg_hba.conf 确保本地 replication 连接 (pg_basebackup 需要) ----
+- name: 检查 pg_hba.conf 是否已有 replication 本地连接规则
+  shell: grep -c 'replication.*127.0.0.1/32\|replication.*::1/128' {{ ivorysql_data_dir }}/pg_hba.conf || echo 0
+  register: hba_replication_exists
+  changed_when: false
+
+- name: 添加本地 replication 连接规则 (pg_basebackup 需要)
+  blockinfile:
+    path: "{{ ivorysql_data_dir }}/pg_hba.conf"
+    block: |
+      # ===== 备份: 本地 replication 连接 (Ansible 自动管理) =====
+      local   replication   all                     trust
+      host    replication   all   127.0.0.1/32      trust
+      host    replication   all   ::1/128           trust
+    marker: "# {mark} ANSIBLE MANAGED BLOCK (backup-replication)"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0600'
+  when: hba_replication_exists.stdout | int == 0
+  notify: reload ivorysql for hba
+
+# ---- 8. 配置 Cron 定时备份 ----
+- name: 配置主节点 Cron 定时全量备份 (每周日凌晨)
+  cron:
+    name: "IvorySQL 全量备份 (pg_basebackup)"
+    user: "{{ ivorysql_user }}"
+    hour: "{{ backup_cron_hour }}"
+    minute: "{{ backup_cron_minute }}"
+    weekday: "{{ backup_cron_day }}"
+    job: "bash {{ backup_base_dir }}/pg_basebackup.sh >> {{ backup_base_dir }}/backup.log 2>&1"
+  when: inventory_hostname in groups['ivorysql_primary']
+
+- name: 配置备节点 Cron 定时全量备份 (错峰执行)
+  cron:
+    name: "IvorySQL 全量备份 (pg_basebackup)"
+    user: "{{ ivorysql_user }}"
+    hour: "{{ backup_standby_cron_hour }}"
+    minute: "{{ backup_cron_minute }}"
+    weekday: "{{ backup_cron_day }}"
+    job: "bash {{ backup_base_dir }}/pg_basebackup.sh >> {{ backup_base_dir }}/backup.log 2>&1"
+  when: inventory_hostname in groups['ivorysql_standby']
+
+- name: 配置 Cron 定时 WAL 归档清理
+  cron:
+    name: "IvorySQL WAL 归档清理"
+    user: "{{ ivorysql_user }}"
+    hour: "{{ backup_wal_cleanup_cron_hour }}"
+    minute: "{{ backup_cron_minute }}"
+    weekday: "*"
+    job: "bash {{ backup_base_dir }}/wal_archive_cleanup.sh >> {{ backup_base_dir }}/wal_cleanup.log 2>&1"
+  when: inventory_hostname in groups['ivorysql_primary']
+
+# ---- 9. 立即执行首次全量备份 (可选, 默认跳过避免耗时) ----
+- name: 是否执行首次全量备份?
+  debug:
+    msg: |
+      ============================================================
+      备份部署完成 — {{ inventory_hostname }}
+        全量备份目录: {{ backup_full_dir }}
+        WAL 归档目录:   {{ backup_wal_dir }}
+        备份脚本:       {{ backup_base_dir }}/pg_basebackup.sh
+        备份日志:       {{ backup_base_dir }}/backup.log
+      ============================================================
+      如需立即执行首次备份:
+        ansible {{ 'ivorysql_primary' if inventory_hostname in groups['ivorysql_primary'] else 'ivorysql_standby' }} -m shell -a \\
+          'su - {{ ivorysql_user }} -c "bash {{ backup_base_dir }}/pg_basebackup.sh"'
+      ============================================================

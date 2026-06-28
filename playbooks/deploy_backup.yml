@@ -1,0 +1,103 @@
+---
+# ============================================================
+# Playbook: deploy_backup.yml
+# IvorySQL 5.3 集群 — 全量备份部署
+# 
+# 功能:
+#   1. 在主/备节点部署 pg_basebackup 全量备份脚本
+#   2. 在主节点启用 WAL 归档 (archive_mode=on)
+#   3. 配置 Cron 定时备份任务
+#   4. 可选: 立即执行首次全量备份
+#
+# 备份策略:
+#   主节点 (192.168.1.201):
+#     每周日凌晨 02:00 — pg_basebackup 全量备份 (gzip 压缩 tar)
+#     持续 — WAL 段自动归档到 /backup/ivorysql/wal/
+#     每天凌晨 03:00 — WAL 归档自动清理 (保留 14 天)
+#   备节点 (192.168.1.202):
+#     每周日凌晨 04:00 — pg_basebackup 全量备份 (错峰执行)
+#
+# 用法:
+#   # 仅部署备份配置 (不执行首次备份)
+#   ansible-playbook -i inventory.ini playbooks/deploy_backup.yml
+#
+#   # 部署 + 立即执行首次备份
+#   ansible-playbook -i inventory.ini playbooks/deploy_backup.yml -e run_first_backup=true
+#
+#   # 仅部署到主节点
+#   ansible-playbook -i inventory.ini playbooks/deploy_backup.yml --limit ivorysql_primary
+#
+#   # 仅部署到备节点
+#   ansible-playbook -i inventory.ini playbooks/deploy_backup.yml --limit ivorysql_standby
+# ============================================================
+
+- name: 部署 IvorySQL 全量备份 — 所有数据库节点
+  hosts: ivorysql_cluster
+  gather_facts: true
+  vars:
+    run_first_backup: false   # 默认不立即执行首次备份
+
+  roles:
+    - role: backup
+
+  post_tasks:
+    # ---- 可选: 立即执行首次全量备份 ----
+    - name: "[可选] 执行首次全量备份 (主节点)"
+      shell: |
+        su - {{ ivorysql_user }} -c "bash {{ backup_base_dir }}/pg_basebackup.sh"
+      register: first_backup
+      when: 
+        - run_first_backup | bool
+        - inventory_hostname in groups['ivorysql_primary']
+      changed_when: true
+
+    - name: "[可选] 显示首次备份结果 (主节点)"
+      debug:
+        msg: "{{ first_backup.stdout_lines }}"
+      when: 
+        - run_first_backup | bool
+        - inventory_hostname in groups['ivorysql_primary']
+        - first_backup.stdout_lines is defined
+
+    - name: "[可选] 执行首次全量备份 (备节点)"
+      shell: |
+        su - {{ ivorysql_user }} -c "bash {{ backup_base_dir }}/pg_basebackup.sh"
+      register: first_backup_sb
+      when: 
+        - run_first_backup | bool
+        - inventory_hostname in groups['ivorysql_standby']
+      changed_when: true
+
+    - name: "[可选] 显示首次备份结果 (备节点)"
+      debug:
+        msg: "{{ first_backup_sb.stdout_lines }}"
+      when: 
+        - run_first_backup | bool
+        - inventory_hostname in groups['ivorysql_standby']
+        - first_backup_sb.stdout_lines is defined
+
+    # ---- 最终摘要 ----
+    - name: 备份部署完成摘要
+      debug:
+        msg: |
+          ============================================================
+           ✅ {{ inventory_hostname }} 备份部署完成
+
+           备份目录:
+             全量备份: {{ backup_full_dir }}
+             WAL 归档: {{ backup_wal_dir }}
+
+           定时任务 (crontab -l -u {{ ivorysql_user }}):
+          {% if inventory_hostname in groups['ivorysql_primary'] %}
+             全量备份: 每周日 {{ backup_cron_hour }}:{{ '%02d' | format(backup_cron_minute) }}
+             WAL 清理: 每天 {{ backup_wal_cleanup_cron_hour }}:00
+          {% else %}
+             全量备份: 每周日 {{ backup_standby_cron_hour }}:{{ '%02d' | format(backup_cron_minute) }}
+          {% endif %}
+
+           手动备份:
+             su - {{ ivorysql_user }} -c 'bash {{ backup_base_dir }}/pg_basebackup.sh'
+
+           查看备份日志:
+             tail -f {{ backup_base_dir }}/*.log
+          ============================================================

@@ -1,0 +1,242 @@
+---
+# ============================================================
+# Role: monitor
+# 监控主机任务：Docker、Prometheus、Grafana、Node Exporter、Postgres Exporter
+# ============================================================
+
+- name: 安装 Docker 依赖
+  dnf:
+    name:
+      - yum-utils
+      - device-mapper-persistent-data
+      - lvm2
+    state: present
+
+- name: 添加 Docker CE 仓库
+  yum_repository:
+    name: docker-ce
+    description: "Docker CE Stable"
+    baseurl: "https://download.docker.com/linux/centos/8/x86_64/stable"
+    enabled: true
+    gpgcheck: false
+    file: docker-ce
+
+- name: 安装 Docker CE
+  dnf:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+
+- name: 启动 Docker 服务
+  systemd:
+    name: docker
+    state: started
+    enabled: true
+
+- name: 配置 Docker 镜像加速器（阿里云等多源）
+  copy:
+    content: |
+      {
+        "registry-mirrors": [
+          "https://registry.cn-hangzhou.aliyuncs.com",
+          "https://docker.m.daocloud.io",
+          "https://dockerproxy.com",
+          "https://mirror.ccs.tencentyun.com",
+          "https://hub-mirror.c.163.com"
+        ],
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "100m",
+          "max-file": "3"
+        }
+      }
+    dest: /etc/docker/daemon.json
+    mode: '0644'
+
+- name: 重启 Docker 加载镜像加速配置
+  systemd:
+    name: docker
+    state: restarted
+    daemon_reload: true
+
+- name: 安装 docker-compose (standalone) - 备用
+  get_url:
+    url: "https://github.com/docker/compose/releases/download/v2.24.0/docker-compose-linux-x86_64"
+    dest: /usr/local/bin/docker-compose
+    mode: '0755'
+  ignore_errors: true
+  failed_when: false
+
+- name: 创建监控目录结构
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /opt/monitor
+    - /opt/monitor/prometheus
+    - /opt/monitor/alertmanager
+    - /opt/monitor/grafana
+    - /opt/monitor/grafana/dashboards
+    - /opt/monitor/grafana/provisioning
+    - /opt/monitor/grafana/provisioning/datasources
+    - /opt/monitor/grafana/provisioning/dashboards
+
+- name: 部署 docker-compose.yml
+  template:
+    src: docker-compose.yml.j2
+    dest: /opt/monitor/docker-compose.yml
+    mode: '0644'
+
+- name: 部署 Prometheus 配置
+  template:
+    src: prometheus.yml.j2
+    dest: /opt/monitor/prometheus/prometheus.yml
+    mode: '0644'
+
+- name: 部署 Prometheus 告警规则
+  template:
+    src: prometheus-alert-rules.yml.j2
+    dest: /opt/monitor/prometheus/alert-rules.yml
+    mode: '0644'
+
+- name: 部署 Alertmanager 配置
+  template:
+    src: alertmanager.yml.j2
+    dest: /opt/monitor/alertmanager/alertmanager.yml
+    mode: '0644'
+
+- name: 部署 Grafana 数据源配置
+  template:
+    src: grafana-datasources.yml.j2
+    dest: /opt/monitor/grafana/provisioning/datasources/datasources.yml
+    mode: '0644'
+
+- name: 部署 Grafana Dashboard 配置
+  copy:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: 'default'
+          orgId: 1
+          folder: ''
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards
+    dest: /opt/monitor/grafana/provisioning/dashboards/dashboards.yml
+    mode: '0644'
+
+# ---- 从 Grafana.com 下载社区 PostgreSQL Dashboard ----
+- name: 下载 PostgreSQL Overview Dashboard (ID 9628)
+  get_url:
+    url: "https://grafana.com/api/dashboards/9628/revisions/latest/download"
+    dest: /tmp/grafana-dashboard-9628.json
+    mode: '0644'
+  register: dl_9628
+  retries: 3
+  delay: 5
+  until: dl_9628 is succeeded
+
+- name: 下载 PostgreSQL Database Dashboard (ID 24298)
+  get_url:
+    url: "https://grafana.com/api/dashboards/24298/revisions/latest/download"
+    dest: /tmp/grafana-dashboard-24298.json
+    mode: '0644'
+  register: dl_24298
+  retries: 3
+  delay: 5
+  until: dl_24298 is succeeded
+
+- name: 写入 Dashboard JSON 处理脚本
+  copy:
+    content: |
+      #!/usr/bin/env python3
+      import json
+
+      dashboards = [
+          ('/tmp/grafana-dashboard-9628.json',  '/opt/monitor/grafana/dashboards/postgresql-overview.json',   'PostgreSQL Overview',   'pg-overview-9628'),
+          ('/tmp/grafana-dashboard-24298.json', '/opt/monitor/grafana/dashboards/postgresql-database.json',  'PostgreSQL Database',   'pg-database-24298'),
+      ]
+
+      for src, dst, title, uid in dashboards:
+          with open(src, 'r') as f:
+              data = json.load(f)
+
+          # Remove grafana.com import metadata to avoid provisioning errors
+          data.pop('__inputs', None)
+          data.pop('__requires', None)
+
+          # Replace all ${DS_PROMETHEUS} references with our datasource name
+          raw = json.dumps(data)
+          raw = raw.replace('${DS_PROMETHEUS}', 'Prometheus')
+
+          dashboard_data = json.loads(raw)
+
+          # Strip id and set title/uid
+          dashboard_data.pop('id', None)
+          dashboard_data['title'] = title
+          dashboard_data['uid'] = uid
+
+          with open(dst, 'w') as f:
+              json.dump(dashboard_data, f, indent=2, ensure_ascii=False)
+          print('OK: {} ({})'.format(dst, title))
+    dest: /tmp/fix_dashboards.py
+    mode: '0755'
+
+- name: 执行 Dashboard JSON 处理脚本
+  shell: python3 /tmp/fix_dashboards.py
+  changed_when: true
+
+- name: 清理处理脚本
+  file:
+    path: /tmp/fix_dashboards.py
+    state: absent
+
+- name: 清理临时 dashboard 下载文件
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /tmp/grafana-dashboard-9628.json
+    - /tmp/grafana-dashboard-24298.json
+
+- name: 清除 Grafana 数据库缓存（确保 dashboard 重新 provisioning）
+  shell: |
+    docker compose -f /opt/monitor/docker-compose.yml stop grafana 2>/dev/null || true
+    rm -f /var/lib/docker/volumes/monitor_grafana_data/_data/grafana.db 2>/dev/null || true
+  changed_when: false
+
+- name: 启动监控栈（使用 docker compose 插件）
+  shell: |
+    cd /opt/monitor
+    docker compose down --remove-orphans 2>/dev/null || true
+    docker compose up -d
+  register: monitor_start
+  changed_when: true
+
+- name: 等待监控服务就绪
+  wait_for:
+    port: "{{ item }}"
+    host: "{{ monitor_ip }}"
+    delay: 3
+    timeout: 60
+  loop:
+    - "{{ prometheus_port }}"
+    - "{{ alertmanager_port }}"
+    - "{{ grafana_port }}"
+
+- name: 显示监控访问信息
+  debug:
+    msg:
+      - "==========================================="
+      - "监控平台部署完成"
+      - "Prometheus:   http://{{ monitor_ip }}:{{ prometheus_port }}"
+      - "Alertmanager: http://{{ monitor_ip }}:{{ alertmanager_port }}"
+      - "Grafana:      http://{{ monitor_ip }}:{{ grafana_port }} ({{ grafana_admin_user }}/{{ grafana_admin_password }})"
+      - "==========================================="

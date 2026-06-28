@@ -1,0 +1,12 @@
+---
+# ============================================================
+# IvorySQL 5.3 集群 - 监控平台部署 Playbook
+# 用法：
+#   ansible-playbook playbooks/deploy_monitor.yml
+# ============================================================
+- name: 部署监控平台
+  hosts: monitor
+  gather_facts: yes
+  tags: [monitor]
+  roles:
+    - monitor

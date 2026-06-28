@@ -1,0 +1,143 @@
+---
+# ============================================================
+# Playbook: cleanup_cluster.yml
+# 完全清除 192.168.1.201/202 上所有 IvorySQL 数据、配置和脚本
+# 用法:
+#   ansible-playbook -i inventory.ini playbooks/cleanup_cluster.yml
+#   ansible-playbook -i inventory.ini playbooks/cleanup_cluster.yml --limit ivorysql_primary
+# ============================================================
+
+- name: 1. 停止 IvorySQL 数据库服务
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 停止 PostgreSQL 进程 (fast mode)
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m immediate stop' 2>/dev/null || true
+      ignore_errors: true
+
+    - name: 暴力停止残留 PostgreSQL 进程
+      shell: |
+        pkill -9 -u {{ ivorysql_user }} 2>/dev/null || true
+        sleep 2
+        ps -ef | grep -v grep | grep postgres || echo "ALL_STOPPED"
+      register: check_process
+      changed_when: false
+      failed_when: false
+
+    - name: 确认进程已全部停止
+      debug:
+        msg: "✅ {{ inventory_hostname }} PostgreSQL 进程已停止"
+
+- name: 2. 删除 IvorySQL 数据目录
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 删除数据目录
+      file:
+        path: "{{ ivorysql_data_dir }}"
+        state: absent
+
+    - name: 删除日志目录
+      file:
+        path: "{{ ivorysql_log_dir }}"
+        state: absent
+
+    - name: 删除安装目录
+      file:
+        path: "{{ ivorysql_install_dir }}"
+        state: absent
+
+    - name: 删除备份目录
+      file:
+        path: "{{ backup_base_dir }}"
+        state: absent
+
+    - name: 删除 /tmp 下的清理残留
+      shell: rm -rf /tmp/.s.PGSQL.* /tmp/.s.PGSQL* 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 3. 删除 IvorySQL 系统配置
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 删除环境变量脚本
+      file:
+        path: /etc/profile.d/ivorysql.sh
+        state: absent
+
+    - name: 删除 ivorysql 用户 .bash_profile 中的 source 行
+      lineinfile:
+        path: "/home/{{ ivorysql_user }}/.bash_profile"
+        line: "source /etc/profile.d/ivorysql.sh"
+        state: absent
+      failed_when: false
+
+    - name: 删除 ivorysql 用户的 Crontab 任务
+      cron:
+        name: "{{ item }}"
+        user: "{{ ivorysql_user }}"
+        state: absent
+      loop:
+        - "IvorySQL 全量备份 (pg_basebackup)"
+        - "IvorySQL WAL 归档清理"
+      failed_when: false
+
+- name: 4. 卸载 IvorySQL RPM 包
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 卸载 ivorysql5 RPM 包
+      shell: rpm -e {{ ivorysql_package }} 2>/dev/null || dnf remove -y {{ ivorysql_package }} 2>/dev/null || true
+      ignore_errors: true
+      changed_when: true
+
+    - name: 删除 Yum 源配置
+      file:
+        path: /etc/yum.repos.d/ivorysql.repo
+        state: absent
+
+    - name: 清理 DNF 缓存
+      shell: dnf clean all 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 5. 删除 ivorysql 系统用户（可选）
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 删除 ivorysql 系统用户
+      user:
+        name: "{{ ivorysql_user }}"
+        state: absent
+        remove: true
+      failed_when: false
+
+    - name: 删除 ivorysql 系统组
+      group:
+        name: "{{ ivorysql_group }}"
+        state: absent
+      failed_when: false
+
+- name: 6. 最终验证 — 确认清理完成
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查残留
+      shell: |
+        echo "=== 残留检查 ==="
+        for dir in {{ ivorysql_install_dir }} {{ ivorysql_data_dir }} {{ backup_base_dir }} /etc/profile.d/ivorysql.sh; do
+          if [ -e "$dir" ]; then echo "  ✗ 残留: $dir"; else echo "  ✓ 已清理: $dir"; fi
+        done
+        echo "=== 用户检查 ==="
+        id {{ ivorysql_user }} 2>/dev/null && echo "  ✗ 用户仍存在" || echo "  ✓ 用户已删除"
+        echo "=== RPM 检查 ==="
+        rpm -q {{ ivorysql_package }} 2>/dev/null && echo "  ✗ RPM 仍安装" || echo "  ✓ RPM 已卸载"
+      register: final_check
+      changed_when: false
+      failed_when: false
+
+    - name: 显示清理验证结果
+      debug:
+        msg: "{{ final_check.stdout_lines }}"

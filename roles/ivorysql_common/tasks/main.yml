@@ -1,0 +1,106 @@
+---
+# ============================================================
+# Role: ivorysql_common
+# 所有节点的通用任务：用户创建、yum 源配置、安装、防火墙
+# ============================================================
+
+- name: 关闭 SELinux
+  selinux:
+    state: disabled
+  register: selinux_result
+  failed_when: false
+
+- name: 临时关闭 SELinux（无需重启）
+  shell: setenforce 0
+  register: setenforce_result
+  failed_when: false
+  changed_when: setenforce_result.rc == 0
+
+- name: 停止并禁用 firewalld
+  systemd:
+    name: firewalld
+    state: stopped
+    enabled: false
+  ignore_errors: true
+
+- name: 创建 ivorysql 系统组
+  group:
+    name: "{{ ivorysql_group }}"
+    state: present
+
+- name: 创建 ivorysql 系统用户
+  user:
+    name: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    shell: /bin/bash
+    create_home: true
+    state: present
+
+- name: 配置 IvorySQL Yum 源（默认禁用，离线安装用本地 RPM）
+  yum_repository:
+    name: ivorysql5
+    description: "IvorySQL Server 5 - $releasever $basearch"
+    baseurl: "{{ ivorysql_yum_repo_url }}"
+    enabled: false
+    gpgcheck: false
+    file: ivorysql
+
+- name: 检查 IvorySQL 是否已安装
+  shell: rpm -q {{ ivorysql_package }}
+  register: ivorysql_installed
+  failed_when: false
+  changed_when: false
+
+- name: 安装 IvorySQL 依赖包
+  dnf:
+    name:
+      - lz4
+      - libicu
+      - libxslt
+      - python3
+    state: present
+  when: ivorysql_installed.rc != 0
+
+- name: 上传 IvorySQL RPM 包
+  copy:
+    src: "files/{{ ivorysql_rpm_file }}"
+    dest: "/tmp/{{ ivorysql_rpm_file }}"
+    mode: '0644'
+  when: ivorysql_installed.rc != 0
+
+- name: 安装 IvorySQL 5.3（离线 RPM）
+  shell: rpm -ivh --nodeps /tmp/{{ ivorysql_rpm_file }}
+  when: ivorysql_installed.rc != 0
+
+- name: 创建日志目录
+  file:
+    path: "{{ ivorysql_log_dir }}"
+    state: directory
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0755'
+
+- name: 设置安装目录权限
+  file:
+    path: "{{ ivorysql_install_dir }}"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    recurse: true
+    state: directory
+
+- name: 配置环境变量（/etc/profile.d/）
+  template:
+    src: ivorysql_env.sh.j2
+    dest: /etc/profile.d/ivorysql.sh
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: 配置 ivorysql 用户的 ~/.bash_profile
+  lineinfile:
+    path: "/home/{{ ivorysql_user }}/.bash_profile"
+    line: "source /etc/profile.d/ivorysql.sh"
+    create: true
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0644'

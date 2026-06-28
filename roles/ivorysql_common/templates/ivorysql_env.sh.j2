@@ -1,0 +1,8 @@
+# IvorySQL 环境变量配置
+# 由 Ansible 自动生成，请勿手动修改
+
+export PATH={{ ivorysql_bin_dir }}:$PATH
+export PGDATA={{ ivorysql_data_dir }}
+export PGDATABASE={{ ivorysql_db_name }}
+export PGUSER={{ ivorysql_db_user }}
+export PGPORT={{ ivorysql_port }}

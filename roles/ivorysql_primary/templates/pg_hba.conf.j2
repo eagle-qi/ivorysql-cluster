@@ -1,0 +1,22 @@
+# ============================================================
+# IvorySQL 主节点 pg_hba.conf 追加配置
+# 由 Ansible 自动生成，基于模板 pg_hba.conf.j2
+# ============================================================
+
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+
+# 本地连接
+local   all             all                                     trust
+host    all             all             127.0.0.1/32            trust
+host    all             all             ::1/128                 trust
+
+# 流复制用户 - 允许备节点连接
+host    replication     {{ replication_user }}  {{ standby_ip }}/32      md5
+host    replication     {{ replication_user }}  {{ primary_ip }}/32      md5
+
+# 数据库用户 - 集群内网段访问
+host    all             all             {{ standby_ip }}/32      md5
+host    all             all             {{ monitor_ip }}/32      md5
+
+# 生产环境建议修改为更严格的认证策略
+# 此处 demo 环境使用 trust/md5

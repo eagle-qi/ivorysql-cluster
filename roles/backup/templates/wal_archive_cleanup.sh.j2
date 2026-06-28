@@ -1,0 +1,75 @@
+#!/bin/bash
+# ============================================================
+# IvorySQL WAL 归档清理脚本
+# 由 Ansible 自动生成 — 模板: wal_archive_cleanup.sh.j2
+# 目标主机: {{ inventory_hostname }}
+# ============================================================
+#
+# 功能:
+#   1. 清理超过保留天数的 WAL 归档文件
+#   2. 检查最近的 WAL 归档是否正常
+#
+# Cron 调度: 每天凌晨 {{ backup_wal_cleanup_cron_hour }}:{{ '%02d' | format(backup_cron_minute) }}
+# ============================================================
+
+set -euo pipefail
+
+WAL_DIR="{{ backup_wal_dir }}"
+WAL_RETENTION_DAYS={{ backup_wal_retention_days }}
+LOG_FILE="{{ backup_base_dir }}/wal_cleanup.log"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "${LOG_FILE}"
+}
+
+# ---- 确认 WAL 归档目录存在 ----
+if [ ! -d "${WAL_DIR}" ]; then
+    log "WARNING: WAL 归档目录 ${WAL_DIR} 不存在, 跳过清理"
+    exit 0
+fi
+
+log "============================================================"
+log "开始 WAL 归档清理"
+log "  WAL 目录:       ${WAL_DIR}"
+log "  保留天数:       ${WAL_RETENTION_DAYS} 天"
+log "============================================================"
+
+# ---- 统计清理前状态 ----
+TOTAL_BEFORE=$(find "${WAL_DIR}" -type f 2>/dev/null | wc -l)
+SIZE_BEFORE=$(du -sh "${WAL_DIR}" 2>/dev/null | cut -f1)
+log "清理前: ${TOTAL_BEFORE} 个 WAL 文件, 共 ${SIZE_BEFORE}"
+
+# ---- 清理过期 WAL 文件 ----
+DELETED_COUNT=0
+find "${WAL_DIR}" -type f -mtime +${WAL_RETENTION_DAYS} -name "*" 2>/dev/null | while read -r wal_file; do
+    log "  删除过期 WAL: $(basename "${wal_file}")"
+    rm -f "${wal_file}"
+done
+
+# 重新统计
+TOTAL_AFTER=$(find "${WAL_DIR}" -type f 2>/dev/null | wc -l)
+SIZE_AFTER=$(du -sh "${WAL_DIR}" 2>/dev/null | cut -f1)
+REMOVED=$((TOTAL_BEFORE - TOTAL_AFTER))
+
+log "清理后: ${TOTAL_AFTER} 个 WAL 文件, 共 ${SIZE_AFTER}"
+log "本次清理: ${REMOVED} 个文件"
+
+# ---- 检查最近 WAL 归档活跃度 ----
+log "检查最近 24 小时内 WAL 归档活跃度..."
+RECENT_WAL=$(find "${WAL_DIR}" -type f -mmin -1440 2>/dev/null | wc -l)
+if [ "${RECENT_WAL}" -eq 0 ]; then
+    log "WARNING: 最近 24 小时内没有新的 WAL 归档文件!"
+    log "  可能原因:"
+    log "    1. 数据库写入量极少"
+    log "    2. archive_command 执行失败"
+    log "    3. archive_mode 未开启"
+else
+    log "最近 24 小时归档: ${RECENT_WAL} 个 WAL 文件 - 正常 ✓"
+fi
+
+# ---- 列出最近的 WAL 文件 (最后 5 个) ----
+log "最近归档的 WAL 文件 (最后 5 个):"
+ls -lt "${WAL_DIR}"/ 2>/dev/null | head -6 | tee -a "${LOG_FILE}"
+
+log "WAL 归档清理完成"
+exit 0

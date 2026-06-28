@@ -1,0 +1,84 @@
+---
+# ============================================================
+# Role: ivorysql_standby
+# 备节点任务：pg_basebackup、配置、启动
+# ============================================================
+
+- name: 确认主节点可连接
+  wait_for:
+    port: "{{ ivorysql_port }}"
+    host: "{{ primary_ip }}"
+    delay: 2
+    timeout: 60
+
+- name: 停止备节点数据库（如果运行中）
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' && \
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+  failed_when: false
+  changed_when: false
+
+- name: 清空旧数据目录
+  file:
+    path: "{{ ivorysql_data_dir }}"
+    state: absent
+  when: standby_clean_data | default(true)
+
+- name: 创建数据目录
+  file:
+    path: "{{ ivorysql_data_dir }}"
+    state: directory
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0700'
+
+- name: 从主节点执行 pg_basebackup 搭建流复制
+  shell: |
+    su - {{ ivorysql_user }} -c 'PGPASSWORD={{ replication_password }} {{ ivorysql_bin_dir }}/pg_basebackup \
+      -F p -P -X stream \
+      -R \
+      -h {{ primary_ip }} \
+      -p {{ ivorysql_port }} \
+      -U {{ replication_user }} \
+      -D {{ ivorysql_data_dir }} \
+      -S standby_slot'
+  register: basebackup_result
+  changed_when: true
+
+- name: 配置备节点 postgresql.conf 追加参数
+  blockinfile:
+    path: "{{ ivorysql_data_dir }}/postgresql.conf"
+    block: |
+
+      # ===== 备节点追加配置 =====
+      hot_standby = on
+      hot_standby_feedback = on
+      primary_conninfo = 'host={{ primary_ip }} port={{ ivorysql_port }} user={{ replication_user }} password={{ replication_password }} application_name=standby1'
+      primary_slot_name = 'standby_slot'
+      restore_command = ''
+      archive_cleanup_command = ''
+    marker: "# {mark} ANSIBLE MANAGED BLOCK (standby)"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0600'
+
+- name: 启动备节点数据库
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+  register: standby_start
+  changed_when: standby_start.rc == 0
+
+- name: 等待备节点就绪
+  wait_for:
+    port: "{{ ivorysql_port }}"
+    host: "{{ standby_ip }}"
+    delay: 3
+    timeout: 30
+
+- name: 验证备节点运行状态
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT pg_is_in_recovery()"'
+  register: recovery_check
+  changed_when: false
+
+- name: 显示备节点恢复状态
+  debug:
+    msg: "备节点 {{ standby_ip }} 处于恢复模式: {{ recovery_check.stdout_lines }}"

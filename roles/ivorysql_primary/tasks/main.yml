@@ -1,0 +1,83 @@
+---
+# ============================================================
+# Role: ivorysql_primary
+# 主节点任务：initdb、流复制配置、启动服务、创建复制用户
+# ============================================================
+
+- name: 检查数据目录是否已初始化
+  stat:
+    path: "{{ ivorysql_data_dir }}/PG_VERSION"
+  register: pg_version_file
+
+- name: 初始化数据库（initdb）
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/initdb -D {{ ivorysql_data_dir }} \
+      --encoding=UTF8 --locale=en_US.UTF-8 \
+      --data-checksums'
+  when: not pg_version_file.stat.exists
+
+- name: 配置 postgresql.conf（流复制参数）
+  template:
+    src: postgresql.conf.j2
+    dest: "{{ ivorysql_data_dir }}/postgresql.conf"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0600'
+    backup: true
+  notify: restart ivorysql
+
+- name: 配置 pg_hba.conf（访问控制）
+  template:
+    src: pg_hba.conf.j2
+    dest: "{{ ivorysql_data_dir }}/pg_hba.conf"
+    owner: "{{ ivorysql_user }}"
+    group: "{{ ivorysql_group }}"
+    mode: '0600'
+    backup: true
+  notify: restart ivorysql
+
+- name: 检查数据库是否运行
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status'
+  register: db_status
+  failed_when: false
+  changed_when: false
+
+- name: 启动 IvorySQL 数据库
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+  when: db_status.rc != 0
+
+- name: 等待数据库就绪
+  wait_for:
+    port: "{{ ivorysql_port }}"
+    host: "{{ primary_ip }}"
+    delay: 2
+    timeout: 30
+
+- name: 创建流复制用户
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -tc "SELECT 1 FROM pg_roles WHERE rolname='\''{{ replication_user }}'\''"' | grep -q 1 || \
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "CREATE ROLE {{ replication_user }} WITH REPLICATION LOGIN PASSWORD '\''{{ replication_password }}'\''"'
+  register: create_repl_user
+  changed_when: "'CREATE ROLE' in create_repl_user.stdout"
+
+- name: 设置数据库超级用户密码
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -p {{ ivorysql_port }} -c "ALTER USER {{ ivorysql_db_user }} PASSWORD '\''{{ ivorysql_db_password }}'\''"'
+  register: set_password
+  changed_when: "'ALTER ROLE' in set_password.stdout"
+
+- name: 创建流复制槽（物理槽）
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -tc "SELECT slot_name FROM pg_replication_slots WHERE slot_name='\''standby_slot'\''"' | grep -q standby_slot || \
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT pg_create_physical_replication_slot('\''standby_slot'\'')"'
+  register: create_slot
+  changed_when: "'pg_create_physical_replication_slot' in create_slot.stdout"
+  failed_when: false
+
+- name: 验证主节点运行状态
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT version()"'
+  register: version_check
+  changed_when: false
+
+- name: 显示主节点版本信息
+  debug:
+    msg: "主节点 {{ primary_ip }} IvorySQL 版本: {{ version_check.stdout_lines }}"

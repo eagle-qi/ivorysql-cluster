@@ -1,0 +1,80 @@
+# ============================================================
+# IvorySQL 5.3 流复制集群 - 全局变量
+# 可在不同环境中修改以下参数实现复用
+# ============================================================
+
+# ==================== 集群拓扑 ====================
+ivorysql_version: "5.3"
+primary_ip: "192.168.10.202"
+standby_ip: "192.168.10.203"
+monitor_ip: "192.168.10.201"
+
+# ==================== IvorySQL 安装参数 ====================
+ivorysql_package: "ivorysql5"
+ivorysql_rpm_file: "IvorySQL-5.3-4dfba1d-20260312.x86_64.rpm"
+ivorysql_install_dir: "/usr/ivory-5"
+ivorysql_data_dir: "/data/ivory-5/data"
+ivorysql_bin_dir: "/usr/ivory-5/bin"
+ivorysql_log_dir: "/data/ivory-5/log"
+ivorysql_port: 5432
+ivorysql_user: "ivorysql"
+ivorysql_group: "ivorysql"
+
+# BCLinux 8.6 / RHEL 8 对应的 yum repo URL
+ivorysql_yum_repo_url: "https://yum.highgo.com/dists/ivorysql-rpms/5/redhat/rhel-8-x86_64"
+
+# 数据库超级用户
+ivorysql_db_user: "ivorysql"
+ivorysql_db_password: "IvorySQL@2026"
+ivorysql_db_name: "ivorysql"
+
+# 流复制用户
+replication_user: "replicator"
+replication_password: "Replicator@2026"
+
+# ==================== 流复制参数 ====================
+max_wal_senders: 10
+wal_keep_segments: 64    # 兼容旧版参数
+wal_keep_size: 1024      # MB, PG13+ 推荐参数
+max_replication_slots: 10
+hot_standby: "on"
+wal_level: "replica"
+synchronous_commit: "on" # 可改为 'off' 使用异步复制
+
+# ==================== 监控参数 ====================
+prometheus_port: 9090
+alertmanager_port: 9093
+grafana_port: 3000
+grafana_admin_user: "gfadmin"
+grafana_admin_password: "GFadmin_2026"
+node_exporter_port: 9100
+postgres_exporter_port: 9187
+postgres_exporter_data_source: "postgresql://ivorysql:IvorySQL%402026@192.168.10.202:5432/ivorysql?sslmode=disable"
+postgres_exporter_data_source_standby: "postgresql://ivorysql:IvorySQL%402026@192.168.10.203:5432/ivorysql?sslmode=disable"
+
+# ==================== 备份参数 ====================
+# 备份根目录
+backup_base_dir: "/backup/ivorysql"
+backup_full_dir: "/backup/ivorysql/full"
+backup_wal_dir: "/backup/ivorysql/wal"
+
+# 备份保留策略
+backup_retention_days: 28                  # 全量备份保留天数 (4 周)
+backup_wal_retention_days: 14              # WAL 归档保留天数
+
+# pg_basebackup 连接参数 (从各自节点本地连接)
+# 主节点本地连接不需要密码 (trust/peer)，备节点通过 replication 用户连接
+backup_source_host: "127.0.0.1"            # 备份源 (本地)
+backup_connect_user: "ivorysql"            # pg_basebackup 连接用户 (需 replication 权限)
+
+# Cron 调度
+backup_cron_hour: 2                        # 全量备份小时 (凌晨)
+backup_cron_minute: 0                      # 全量备份分钟
+backup_cron_day: 0                         # 全量备份星期 (0=周日)
+backup_standby_cron_hour: 4                # 备节点全量备份小时 (错峰)
+backup_wal_cleanup_cron_hour: 3            # WAL 清理小时
+
+# WAL 归档
+archive_mode: "on"
+archive_command: "test ! -f {{ backup_wal_dir }}/%f && cp %p {{ backup_wal_dir }}/%f"
+archive_timeout: 60                        # archive_timeout 秒数, 0=禁用

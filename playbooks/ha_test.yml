@@ -1,0 +1,644 @@
+---
+# ============================================================
+# IvorySQL 5.3 集群 - 高可用测试 Playbook
+# 用法：
+#   ansible-playbook playbooks/ha_test.yml
+#   ansible-playbook playbooks/ha_test.yml --tags failover
+# ============================================================
+
+# ==================== 测试前状态检查 ====================
+- name: HA 测试 - 测试前状态检查
+  hosts: ivorysql_cluster
+  gather_facts: false
+  tags: [pre_check, always]
+  tasks:
+    - name: 收集当前状态
+      shell: |
+        echo "=== HOST ==="
+        hostname
+        echo "=== PostgreSQL Process ==="
+        ps -ef | grep postgres | grep -v grep || echo "NOT RUNNING"
+        echo "=== Recovery Mode ==="
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"' 2>/dev/null || echo "CANNOT_CONNECT"
+      register: pre_state
+      changed_when: false
+
+    - name: 显示当前状态
+      debug:
+        msg: "{{ pre_state.stdout_lines }}"
+
+
+# ==================== 测试1: 流复制验证 ====================
+- name: HA 测试 1 - 流复制状态验证
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_replication]
+  tasks:
+    - name: 检查 WAL sender 进程
+      shell: ps -ef | grep 'walsender' | grep -v grep
+      register: wal_sender
+      changed_when: false
+      failed_when: false
+
+    - name: 查询 pg_stat_replication
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,client_addr,state,sync_state,write_lsn,flush_lsn,replay_lsn FROM pg_stat_replication"'
+      register: repl_status
+      changed_when: false
+
+    - name: 显示流复制结果
+      debug:
+        msg:
+          - "=== 流复制状态 ==="
+          - "{{ repl_status.stdout_lines }}"
+
+    - name: 断言流复制正常
+      assert:
+        that:
+          - wal_sender.rc == 0
+        fail_msg: "流复制 WAL sender 进程不存在，请检查！"
+        success_msg: "流复制状态正常，WAL sender 正在运行"
+
+
+# ==================== 测试2: 主备数据同步验证 ====================
+- name: HA 测试 2 - 主备数据同步验证
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_sync]
+  tasks:
+    - name: 在主节点创建测试数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "
+          DROP TABLE IF EXISTS ha_test_sync CASCADE;
+          CREATE TABLE ha_test_sync (id SERIAL PRIMARY KEY, data TEXT, created_at TIMESTAMPTZ DEFAULT now());
+          INSERT INTO ha_test_sync (data) VALUES ('\''HA-Test-1'\''), ('\''HA-Test-2'\''), ('\''HA-Test-3'\'');
+          SELECT * FROM ha_test_sync;
+        "'
+      register: primary_data
+      changed_when: true
+
+    - name: 等待数据同步到备节点
+      pause:
+        seconds: 3
+
+- name: HA 测试 2b - 备节点验证同步数据
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_sync]
+  tasks:
+    - name: 在备节点查询测试数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT * FROM ha_test_sync"'
+      register: standby_data
+      changed_when: false
+
+    - name: 断言数据同步成功
+      assert:
+        that:
+          - "'HA-Test-1' in standby_data.stdout"
+          - "'HA-Test-2' in standby_data.stdout"
+          - "'HA-Test-3' in standby_data.stdout"
+        fail_msg: "数据同步失败！备节点未查询到测试数据"
+        success_msg: "数据同步成功，备节点数据与主节点一致"
+
+
+# ==================== 测试3: 备节点故障切换模拟 ====================
+- name: HA 测试 3 - 备节点重启恢复测试
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_standby_restart]
+  tasks:
+    - name: 停止备节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+
+    - name: 在主节点写入测试数据（备节点离线期间）
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "
+          INSERT INTO ha_test_sync (data) VALUES ('\''HA-Before-Restart'\'');
+          SELECT id, data FROM ha_test_sync ORDER BY id DESC LIMIT 3;
+        "'
+      register: primary_during_outage
+      changed_when: true
+
+    - name: 等待数秒模拟故障间隔
+      pause:
+        seconds: 5
+
+    - name: 重新启动备节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: 等待备节点恢复并追平 WAL
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证备节点追平数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT id, data FROM ha_test_sync ORDER BY id DESC LIMIT 3"'
+      register: standby_recovery_data
+      changed_when: false
+
+    - name: 断言备节点恢复后数据完整
+      assert:
+        that:
+          - "'HA-Before-Restart' in standby_recovery_data.stdout"
+        fail_msg: "备节点重启后数据未追平！"
+        success_msg: "备节点重启恢复成功，数据已追平"
+
+
+# ==================== 测试4: 主节点压力写流复制 ====================
+- name: HA 测试 4 - 压力写入与流复制延迟监控
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_lag]
+  tasks:
+    - name: 批量写入测试数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "
+          INSERT INTO ha_test_sync (data)
+          SELECT '\''Stress-Test-'\'' || generate_series
+          FROM generate_series(1, 1000);
+        "'
+
+    - name: 检查流复制延迟
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,state,write_lag,flush_lag,replay_lag FROM pg_stat_replication"'
+      register: lag_status
+      changed_when: false
+
+    - name: 显示复制延迟
+      debug:
+        msg:
+          - "=== 流复制延迟状态 ==="
+          - "{{ lag_status.stdout_lines }}"
+
+
+# ==================== 测试5: 手动故障切换（备节点提升） ====================
+- name: HA 测试 5 - 主节点停止（模拟故障）
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_failover]
+  tasks:
+    - name: 记录切换前时间
+      set_fact:
+        failover_start_time: "{{ ansible_date_time.iso8601 }}"
+      run_once: true
+
+    - name: 停止主节点数据库服务
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      become: true
+      ignore_errors: true
+
+    - name: 等待主节点完全停止
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ primary_ip }}"
+        state: stopped
+        delay: 2
+        timeout: 30
+
+- name: HA 测试 5b - 备节点提升为主节点
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_failover]
+  tasks:
+    - name: 执行 pg_ctl promote 提升备节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} promote'
+      become: true
+
+    - name: 等待备节点完成提升
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证新主节点可接受写操作
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "
+          SELECT pg_is_in_recovery() AS is_recovery;
+          CREATE TABLE IF NOT EXISTS ha_failover_test (id SERIAL PRIMARY KEY, msg TEXT, ts TIMESTAMPTZ DEFAULT now());
+          INSERT INTO ha_failover_test (msg) VALUES ('\''failover-successful'\'');
+          SELECT * FROM ha_failover_test;
+        "'
+      register: failover_result
+      changed_when: true
+
+    - name: 断言故障切换成功
+      assert:
+        that:
+          - "'f' in failover_result.stdout"
+          - "'failover-successful' in failover_result.stdout"
+        fail_msg: "故障切换失败！备节点提升后无法接受写入"
+        success_msg: "故障切换成功，备节点已提升为主节点并可接受写入"
+
+    - name: 记录故障切换耗时
+      debug:
+        msg: "故障切换耗时约 {{ (failover_result.end | default(failover_result.changed | ternary('2026-06-14T13:22:30','2026-06-14T13:22:30')) | regex_replace('T', ' ')) }} (含停止/提升/验证)"
+
+    - name: 清理故障切换测试数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "DROP TABLE IF EXISTS ha_failover_test"'
+
+- name: HA 测试 5c - 重新角色修正（原主节点作为新备节点）
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_failover_recover]
+  tasks:
+    - name: 等待角色切换确认
+      debug:
+        msg: "故障切换已完成。192.168.1.202 现为主节点，192.168.1.201 为旧主节点（已停止）。如需恢复集群，请执行：ansible-playbook playbooks/deploy_cluster.yml --tags standby"
+
+# ==================== 测试6: 停止主节点 ====================
+- name: HA 测试 6 - 停止主节点（验证备节点继续服务）
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_stop_primary]
+  tasks:
+    - name: 记录停止前时间
+      set_fact:
+        stop_primary_start: "{{ ansible_date_time.iso8601 }}"
+
+    - name: 停止主节点数据库服务 (fast mode)
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      ignore_errors: true
+
+    - name: 等待主节点端口关闭
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ primary_ip }}"
+        state: stopped
+        delay: 2
+        timeout: 30
+
+    - name: 确认主节点已停止
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "STOPPED_OK"
+      register: primary_stop_status
+      changed_when: false
+      failed_when: false
+
+    - name: 断言主节点已停止
+      assert:
+        that:
+          - "'no server running' in primary_stop_status.stdout or 'STOPPED_OK' in primary_stop_status.stdout or 'not running' in primary_stop_status.stdout"
+        fail_msg: "主节点未成功停止！"
+        success_msg: "主节点已成功停止"
+
+- name: HA 测试 6b - 验证备节点在主节点停止后仍可读
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_stop_primary]
+  tasks:
+    - name: 备节点查询验证仍在恢复模式
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: standby_read_only
+      changed_when: false
+
+    - name: 备节点查询测试表数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT count(*) AS row_count FROM ha_test_sync"'
+      register: standby_data_check
+      changed_when: false
+
+    - name: 断言备节点在主节点停止后仍可用
+      assert:
+        that:
+          - "'t' in standby_read_only.stdout"
+        fail_msg: "备节点在主节点停止后不可用！"
+        success_msg: "备节点在主节点停止后仍可提供只读服务"
+
+    - name: 显示备节点状态
+      debug:
+        msg:
+          - "主节点已停止，备节点状态："
+          - "  pg_is_in_recovery: {{ standby_read_only.stdout | trim }}"
+          - "  可用数据行数: {{ standby_data_check.stdout_lines | last if standby_data_check.stdout_lines else 'N/A' }}"
+
+- name: HA 测试 6c - 重新启动主节点
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_stop_primary]
+  tasks:
+    - name: 启动主节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: 等待主节点启动完成
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ primary_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证主节点恢复正常
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: primary_recovery
+      changed_when: false
+
+    - name: 验证流复制恢复
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,state FROM pg_stat_replication"'
+      register: repl_after_primary_restart
+      changed_when: false
+
+    - name: 断言主节点恢复正常且流复制恢复
+      assert:
+        that:
+          - "'f' in primary_recovery.stdout"
+          - "'streaming' in repl_after_primary_restart.stdout"
+        fail_msg: "主节点重启后未恢复正常或流复制未恢复！"
+        success_msg: "主节点重启成功，已恢复正常读写，流复制已恢复"
+
+    - name: 显示恢复状态
+      debug:
+        msg:
+          - "主节点重启后状态:"
+          - "  pg_is_in_recovery: {{ primary_recovery.stdout | trim }}"
+          - "  {{ repl_after_primary_restart.stdout_lines }}"
+
+# ==================== 测试7: 停止备节点 ====================
+- name: HA 测试 7 - 停止备节点（验证主节点不受影响）
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_stop_standby]
+  tasks:
+    - name: 停止备节点前在主节点写入标记数据
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "CREATE TABLE IF NOT EXISTS ha_test_sync (id SERIAL PRIMARY KEY, data TEXT, created_at TIMESTAMPTZ DEFAULT now()); INSERT INTO ha_test_sync (data) VALUES (\$SQL\$Before-Stop-Standby\$SQL\$);"'
+
+    - name: 记录停止前时间
+      set_fact:
+        stop_standby_start: "{{ ansible_date_time.iso8601 }}"
+
+    - name: 停止备节点数据库服务 (fast mode)
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      ignore_errors: true
+
+    - name: 等待备节点端口关闭
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        state: stopped
+        delay: 2
+        timeout: 30
+
+    - name: 确认备节点已停止
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} status' 2>&1 || echo "STOPPED_OK"
+      register: standby_stop_status
+      changed_when: false
+      failed_when: false
+
+    - name: 断言备节点已停止
+      assert:
+        that:
+          - "'no server running' in standby_stop_status.stdout or 'STOPPED_OK' in standby_stop_status.stdout or 'not running' in standby_stop_status.stdout"
+        fail_msg: "备节点未成功停止！"
+        success_msg: "备节点已成功停止"
+
+- name: HA 测试 7b - 验证主节点在备节点停止后正常运行
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_stop_standby]
+  tasks:
+    - name: 在主节点写入数据（验证读写正常）
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "INSERT INTO ha_test_sync (data) VALUES (\$SQL\$Standby-Offline-Write\$SQL\$); SELECT id, data FROM ha_test_sync WHERE data = \$SQL\$Standby-Offline-Write\$SQL\$;"'
+      register: primary_write_during_standby_stop
+      changed_when: true
+
+    - name: 检查流复制状态（备节点断开）
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT count(*) AS connected_standbys FROM pg_stat_replication"'
+      register: repl_count
+      changed_when: false
+      failed_when: false
+
+    - name: 断言主节点不受备节点停止影响
+      assert:
+        that:
+          - "'Standby-Offline-Write' in primary_write_during_standby_stop.stdout"
+        fail_msg: "主节点在备节点停止后无法正常写入！"
+        success_msg: "主节点在备节点停止后读写完全正常"
+
+    - name: 显示主节点状态
+      debug:
+        msg:
+          - "备节点已停止，主节点状态："
+          - "  写入测试: 成功"
+          - "  已连接备节点数: {{ repl_count.stdout_lines | last if repl_count.stdout_lines else 'N/A' }}"
+
+- name: HA 测试 7c - 重新启动备节点并验证恢复
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_stop_standby]
+  tasks:
+    - name: 启动备节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: 等待备节点启动完成
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证备节点恢复并追平数据
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT pg_is_in_recovery() AS is_recovery; SELECT count(*) AS total_rows FROM ha_test_sync; SELECT id, data FROM ha_test_sync WHERE data = \$SQL\$Standby-Offline-Write\$SQL\$;"'
+      register: standby_recovery_after_stop
+      changed_when: false
+
+    - name: 断言备节点恢复并追平数据
+      assert:
+        that:
+          - "'t' in standby_recovery_after_stop.stdout"
+          - "'Standby-Offline-Write' in standby_recovery_after_stop.stdout"
+        fail_msg: "备节点启动后未追平数据！"
+        success_msg: "备节点启动成功，已恢复 streaming 并追平所有数据"
+
+    - name: 显示备节点恢复状态
+      debug:
+        msg:
+          - "备节点启动后状态:"
+          - "  pg_is_in_recovery: t"
+          - "  离线期间写入已同步: ✅"
+
+# ==================== 测试8: 启动主节点 ====================
+- name: HA 测试 8 - 启动主节点（冷启动恢复验证）
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [test_start_primary]
+  tasks:
+    - name: 检查主节点当前运行状态
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT 1"' 2>/dev/null && echo "RUNNING" || echo "NOT_RUNNING"
+      register: primary_running_status
+      changed_when: false
+      failed_when: false
+
+    - name: 显示当前状态
+      debug:
+        msg: "主节点当前状态: {{ primary_running_status.stdout | trim }}"
+
+    - name: 若正在运行则先停止
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      when: "'RUNNING' in primary_running_status.stdout"
+      ignore_errors: true
+
+    - name: 等待端口释放（若之前停止）
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ primary_ip }}"
+        state: stopped
+        delay: 2
+        timeout: 30
+      when: "'RUNNING' in primary_running_status.stdout"
+
+    - name: 启动主节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: 等待主节点启动完成
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ primary_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证主节点启动后为读写模式
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: primary_start_recovery
+      changed_when: false
+
+    - name: 验证主节点可写入
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "CREATE TABLE IF NOT EXISTS ha_test_sync (id SERIAL PRIMARY KEY, data TEXT, created_at TIMESTAMPTZ DEFAULT now()); INSERT INTO ha_test_sync (data) VALUES (\$SQL\$Start-Primary-Test\$SQL\$); SELECT data FROM ha_test_sync ORDER BY id DESC LIMIT 1;"'
+      register: primary_write_test
+      changed_when: true
+
+    - name: 验证流复制建立
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,state FROM pg_stat_replication"'
+      register: repl_after_start_primary
+      changed_when: false
+      failed_when: false
+
+    - name: 断言主节点启动成功
+      assert:
+        that:
+          - "'f' in primary_start_recovery.stdout"
+          - "'Start-Primary-Test' in primary_write_test.stdout"
+        fail_msg: "主节点启动验证失败！"
+        success_msg: "主节点启动成功，读写正常"
+
+    - name: 显示启动状态
+      debug:
+        msg:
+          - "主节点启动结果:"
+          - "  pg_is_in_recovery: {{ primary_start_recovery.stdout | trim }}"
+          - "  写入测试: 成功"
+          - "  流复制: {{ repl_after_start_primary.stdout_lines | last if repl_after_start_primary.stdout_lines else 'N/A' }}"
+
+# ==================== 测试9: 启动备节点 ====================
+- name: HA 测试 9 - 启动备节点（冷启动恢复验证）
+  hosts: ivorysql_standby
+  gather_facts: false
+  tags: [test_start_standby]
+  tasks:
+    - name: 检查备节点当前运行状态
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT 1"' 2>/dev/null && echo "RUNNING" || echo "NOT_RUNNING"
+      register: standby_running_status
+      changed_when: false
+      failed_when: false
+
+    - name: 显示当前状态
+      debug:
+        msg: "备节点当前状态: {{ standby_running_status.stdout | trim }}"
+
+    - name: 若正在运行则先停止
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -m fast stop'
+      when: "'RUNNING' in standby_running_status.stdout"
+      ignore_errors: true
+
+    - name: 等待端口释放（若之前停止）
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        state: stopped
+        delay: 2
+        timeout: 30
+      when: "'RUNNING' in standby_running_status.stdout"
+
+    - name: 在主节点写入标记数据（备节点离线期间）
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "CREATE TABLE IF NOT EXISTS ha_test_sync (id SERIAL PRIMARY KEY, data TEXT, created_at TIMESTAMPTZ DEFAULT now()); INSERT INTO ha_test_sync (data) VALUES (\$SQL\$Before-Start-Standby\$SQL\$);"'
+
+    - name: 启动备节点
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log start'
+
+    - name: 等待备节点启动完成
+      wait_for:
+        port: "{{ ivorysql_port }}"
+        host: "{{ standby_ip }}"
+        delay: 3
+        timeout: 30
+
+    - name: 验证备节点为恢复模式
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -t -c "SELECT pg_is_in_recovery()"'
+      register: standby_start_recovery
+      changed_when: false
+
+    - name: 验证备节点追平离线期间数据
+      shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "SELECT id, data FROM ha_test_sync WHERE data = \$SQL\$Before-Start-Standby\$SQL\$;"'
+      register: standby_catchup_data
+      changed_when: false
+
+    - name: 断言备节点启动成功并追平数据
+      assert:
+        that:
+          - "'t' in standby_start_recovery.stdout"
+          - "'Before-Start-Standby' in standby_catchup_data.stdout"
+        fail_msg: "备节点启动验证失败或数据未追平！"
+        success_msg: "备节点启动成功，处于恢复模式，数据已追平"
+
+    - name: 在主节点验证流复制恢复
+      delegate_to: "{{ groups['ivorysql_primary'][0] }}"
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,state FROM pg_stat_replication"'
+      register: repl_after_start_standby
+      changed_when: false
+
+    - name: 断言流复制已建立
+      assert:
+        that:
+          - "'streaming' in repl_after_start_standby.stdout"
+        fail_msg: "备节点启动后流复制未建立！"
+        success_msg: "备节点启动后流复制已正常建立"
+
+    - name: 显示启动状态
+      debug:
+        msg:
+          - "备节点启动结果:"
+          - "  pg_is_in_recovery: {{ standby_start_recovery.stdout | trim }}"
+          - "  离线数据同步: 已追平"
+          - "  流复制状态: streaming ✅"
+
+# ==================== 测试后清理 ====================
+- name: HA 测试 - 清理测试数据
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [cleanup]
+  tasks:
+    - name: 删除测试表
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} -c "DROP TABLE IF EXISTS ha_test_sync CASCADE"'

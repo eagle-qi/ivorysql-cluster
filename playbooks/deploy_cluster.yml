@@ -1,0 +1,48 @@
+---
+# ============================================================
+# IvorySQL 5.3 流复制集群 - 一键部署 Playbook
+# 用法：
+#   ansible-playbook playbooks/deploy_cluster.yml
+#   ansible-playbook playbooks/deploy_cluster.yml --tags common,primary
+#   ansible-playbook playbooks/deploy_cluster.yml --tags standby
+# ============================================================
+- name: 1. 通用环境准备（所有节点）
+  hosts: ivorysql_cluster
+  gather_facts: yes
+  tags: [common, always]
+  roles:
+    - ivorysql_common
+
+- name: 2. 部署 IvorySQL 主节点
+  hosts: ivorysql_primary
+  gather_facts: yes
+  tags: [primary, always]
+  vars:
+    standby_clean_data: false
+  roles:
+    - ivorysql_primary
+
+- name: 3. 部署 IvorySQL 备节点（搭建流复制）
+  hosts: ivorysql_standby
+  gather_facts: yes
+  tags: [standby, always]
+  vars:
+    standby_clean_data: true
+  roles:
+    - ivorysql_standby
+
+- name: 4. 验证集群流复制状态
+  hosts: ivorysql_primary
+  gather_facts: false
+  tags: [verify, always]
+  tasks:
+    - name: 查询流复制状态
+      shell: |
+        su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/psql -U {{ ivorysql_db_user }} -p {{ ivorysql_port }} -d {{ ivorysql_db_name }} \
+          -c "SELECT application_name,client_addr,state,sync_state,write_lag,flush_lag,replay_lag FROM pg_stat_replication"'
+      register: replication_status
+      changed_when: false
+
+    - name: 显示流复制状态
+      debug:
+        msg: "{{ replication_status.stdout_lines }}"

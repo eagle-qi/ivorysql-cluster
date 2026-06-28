@@ -1,0 +1,19 @@
+---
+# IvorySQL 备份角色 handlers
+# 由 Ansible notify 调用
+
+- name: restart ivorysql for archive
+  shell: |
+    su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log restart'
+    # 等待端口重新就绪 (restart 可能异步返回)
+    for i in $(seq 1 30); do
+      ss -tlnp | grep -q ':{{ ivorysql_port }} ' && break
+      sleep 1
+    done
+    ss -tlnp | grep -q ':{{ ivorysql_port }} ' && echo "PORT_READY" || echo "PORT_NOT_READY"
+  register: restart_result
+  changed_when: restart_result.rc == 0
+  failed_when: "'PORT_NOT_READY' in restart_result.stdout"
+
+- name: reload ivorysql for hba
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} reload'

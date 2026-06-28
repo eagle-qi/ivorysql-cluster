@@ -1,0 +1,13 @@
+---
+# ============================================================
+# Role: ivorysql_common - handlers
+# ============================================================
+
+- name: restart ivorysql
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} -l {{ ivorysql_log_dir }}/ivorysql.log restart'
+  register: restart_result
+  changed_when: restart_result.rc == 0
+  failed_when: restart_result.rc != 0
+
+- name: reload ivorysql
+  shell: su - {{ ivorysql_user }} -c '{{ ivorysql_bin_dir }}/pg_ctl -D {{ ivorysql_data_dir }} reload'

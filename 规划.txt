@@ -1,0 +1,20 @@
+参考 https://docs.ivorysql.org/cn/ivorysql-doc/v5.3/4.2 使用ansible 安装ivorysql 5.3 流复制集群
+ivorysql主节点：192.168.1.201
+ivorysql备节点：192.168.1.202
+
+监控主机：192.168.1.200 ，使用docker-compose 安装prometheus、grafana监控
+
+
+输出详细的ansile一键部署脚本、参数文件，输出ivorysql集群安装手册，这个一键脚本可以在不同环境中复用
+输出ansible高可用测试脚本、高可用测试报告
+输出应急处理手册、应急方案
+脚本、文档存放到/Users/monkey/ivorysql-cluster
+
+以上3台主机的登录方式
+用户名：root
+密码：oracle
+连接方式：ssh
+端口：22
+
+
+

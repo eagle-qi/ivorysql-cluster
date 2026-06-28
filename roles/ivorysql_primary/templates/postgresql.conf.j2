@@ -1,0 +1,57 @@
+# ============================================================
+# IvorySQL 主节点 postgresql.conf
+# 由 Ansible 自动生成，基于模板 postgresql.conf.j2
+# ============================================================
+
+listen_addresses = '*'
+port = {{ ivorysql_port }}
+max_connections = 200
+
+# 内存配置
+shared_buffers = 512MB
+effective_cache_size = 2GB
+work_mem = 32MB
+maintenance_work_mem = 128MB
+
+# WAL 配置
+wal_level = {{ wal_level }}
+fsync = on
+synchronous_commit = {{ synchronous_commit }}
+wal_sync_method = fdatasync
+full_page_writes = on
+wal_log_hints = on
+
+# 流复制发送端
+max_wal_senders = {{ max_wal_senders }}
+wal_keep_size = {{ wal_keep_size }}
+max_replication_slots = {{ max_replication_slots }}
+
+# 日志
+logging_collector = on
+log_directory = '{{ ivorysql_log_dir }}'
+log_filename = 'ivorysql-%a.log'
+log_truncate_on_rotation = on
+log_rotation_age = 1d
+log_rotation_size = 0
+log_min_duration_statement = 1000
+log_line_prefix = '%m [%p] %q%u@%d '
+log_statement = 'ddl'
+log_checkpoints = on
+log_connections = on
+log_disconnections = on
+log_lock_waits = on
+log_temp_files = 0
+
+# 热备
+hot_standby = {{ hot_standby }}
+max_standby_streaming_delay = 30s
+wal_receiver_status_interval = 10s
+hot_standby_feedback = on
+
+# 其他
+timezone = 'Asia/Shanghai'
+lc_messages = 'en_US.UTF-8'
+lc_monetary = 'en_US.UTF-8'
+lc_numeric = 'en_US.UTF-8'
+lc_time = 'en_US.UTF-8'
+default_text_search_config = 'pg_catalog.english'
